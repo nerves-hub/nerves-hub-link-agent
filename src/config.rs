@@ -668,6 +668,19 @@ pub struct Reboot {
     /// shutdown.
     #[serde(default = "default_reboot_command")]
     pub command: String,
+    /// Where the agent keeps the update it has installed and not yet rebooted
+    /// into.
+    ///
+    /// NervesHub keeps an update open until the device joins on the new
+    /// firmware, and a deferred reboot can hold that open for hours. If the
+    /// agent restarts in that time, this file is how its next join still names
+    /// the update rather than leaving NervesHub to abandon one that worked.
+    /// Written when an install completes and removed when another starts. It
+    /// carries the kernel's boot ID, so a reboot ends it wherever it lives, but
+    /// it has to live somewhere a restart of the service leaves alone: systemd
+    /// empties a `RuntimeDirectory` every time the service stops.
+    #[serde(default = "default_reboot_state_file")]
+    pub state_file: PathBuf,
 }
 
 impl Default for Reboot {
@@ -677,6 +690,7 @@ impl Default for Reboot {
             ask_timeout_secs: None,
             max_defer_secs: None,
             command: default_reboot_command(),
+            state_file: default_reboot_state_file(),
         }
     }
 }
@@ -735,6 +749,9 @@ fn default_ask_timeout() -> u64 {
 }
 fn default_reboot_command() -> String {
     "sudo reboot".into()
+}
+fn default_reboot_state_file() -> PathBuf {
+    PathBuf::from("/var/lib/nerves-hub-link-agent/awaiting-reboot.json")
 }
 fn default_script_dir() -> PathBuf {
     PathBuf::from("/var/lib/nerves-hub-link-agent/scripts")

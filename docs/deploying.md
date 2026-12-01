@@ -45,6 +45,7 @@ scripts, so it has no business running as root. It needs:
 | | |
 | --- | --- |
 | the socket directory | `RuntimeDirectory=` gives it `/run/nerves-hub-link-agent`, owned by the service user and recreated each boot |
+| a state directory | `StateDirectory=` gives it `/var/lib/nerves-hub-link-agent`, which a restart of the service leaves alone. Support scripts run there, and an installed update waiting for its reboot is remembered there (`reboot.state_file`) |
 | write access to the update target | For fwup, group access to the block device. For RAUC, membership of whatever group owns the slots, or let `rauc service` (which does run as root) own the write |
 | the bootloader environment | `fw_setenv` writes it, so the same group access again |
 | `sudo reboot` | one sudoers rule, below |

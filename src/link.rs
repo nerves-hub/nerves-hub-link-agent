@@ -144,7 +144,27 @@ impl Link {
     /// metadata through a per-tool callback: fwup devices send `nerves_fw_*`,
     /// ESP-IDF devices `esp_idf_*`, RAUC devices `rauc_*`. Naming them here
     /// would have every tool claim to be fwup.
-    pub fn join(&mut self, params: &[(&str, Value)]) -> Message {
+    ///
+    /// `currently_downloading` is the UUID of the firmware an install is
+    /// writing, or `None` when nothing is installing, in which case the key is
+    /// left out. NervesHub reads a join without it as a device that is not
+    /// updating and abandons whatever update it had open for it: the update is
+    /// recorded as abandoned and counted against the device as a failure, and
+    /// the progress the install goes on to report belongs to no update. A
+    /// device that reconnects mid-install has to say what it is installing.
+    ///
+    /// `current_update_id` is the `update_id` of the update the device is still
+    /// working on: from the moment it applies it until it reboots into it, so
+    /// it outlasts `currently_downloading` by the time a deferred reboot
+    /// waits. NervesHub keeps that update open and abandons any other. Left
+    /// out when the device is working on nothing, or on an update the server
+    /// sent without an id.
+    pub fn join(
+        &mut self,
+        params: &[(&str, Value)],
+        currently_downloading: Option<&str>,
+        current_update_id: Option<&str>,
+    ) -> Message {
         let reference = self.refs.next_ref();
         self.join_ref = Some(reference.clone());
 
@@ -159,6 +179,14 @@ impl Link {
         if let Some(object) = payload.as_object_mut() {
             for (key, value) in params {
                 object.insert((*key).to_string(), value.clone());
+            }
+
+            if let Some(uuid) = currently_downloading {
+                object.insert("currently_downloading_uuid".to_string(), json!(uuid));
+            }
+
+            if let Some(id) = current_update_id.filter(|id| !id.is_empty()) {
+                object.insert("current_update_id".to_string(), json!(id));
             }
         }
 
@@ -189,10 +217,13 @@ impl Link {
     /// records `unhandled_in` telemetry and drops it. So a payload without
     /// `value` is not a partial report, it is silence: the server showed no
     /// progress at all for this agent until this key was added.
-    pub fn progress(&mut self, stage: Stage, percent: u8) -> Message {
+    ///
+    /// `update_id` is the id the update came with, and every report about the
+    /// update carries it: see [`with_update_id`].
+    pub fn progress(&mut self, stage: Stage, percent: u8, update_id: Option<&str>) -> Message {
         self.device_message(
             event::UPDATE_PROGRESS,
-            json!({ "stage": stage, "value": percent }),
+            with_update_id(json!({ "stage": stage, "value": percent }), update_id),
         )
     }
 
@@ -202,10 +233,15 @@ impl Link {
     ///
     /// `rescheduled` goes through [`Link::rescheduled`] instead: the server
     /// needs a delay with it and refuses the message without one.
-    pub fn status(&mut self, status: &str, reason: Option<&str>) -> Message {
+    pub fn status(
+        &mut self,
+        status: &str,
+        reason: Option<&str>,
+        update_id: Option<&str>,
+    ) -> Message {
         self.device_message(
             event::STATUS_UPDATE,
-            json!({ "status": status, "reason": reason }),
+            with_update_id(json!({ "status": status, "reason": reason }), update_id),
         )
     }
 
@@ -222,14 +258,22 @@ impl Link {
     /// process, and the deferral the device asked for never happens.
     ///
     /// A delay under [`MIN_RESCHEDULE_MINUTES`] is sent as that minimum.
-    pub fn rescheduled(&mut self, delay_minutes: u64, reason: &str) -> Message {
+    pub fn rescheduled(
+        &mut self,
+        delay_minutes: u64,
+        reason: &str,
+        update_id: Option<&str>,
+    ) -> Message {
         self.device_message(
             event::STATUS_UPDATE,
-            json!({
-                "status": "rescheduled",
-                "reason": reason,
-                "delay_for": delay_minutes.max(MIN_RESCHEDULE_MINUTES),
-            }),
+            with_update_id(
+                json!({
+                    "status": "rescheduled",
+                    "reason": reason,
+                    "delay_for": delay_minutes.max(MIN_RESCHEDULE_MINUTES),
+                }),
+                update_id,
+            ),
         )
     }
 
@@ -364,6 +408,25 @@ impl Link {
     }
 }
 
+/// Name the update a report is about.
+///
+/// NervesHub applies a report that carries `update_id` to that update, and
+/// ignores it if the update is no longer the one in progress, so a late report
+/// about an update the device has moved on from cannot land on the next one. A
+/// report without it goes to whatever update is in progress, which is all an
+/// older NervesHub, one that sends no id, ever does. So with no id the key is
+/// left out, not sent as `null` or `""`.
+fn with_update_id(mut payload: Value, update_id: Option<&str>) -> Value {
+    if let (Some(object), Some(id)) = (
+        payload.as_object_mut(),
+        update_id.filter(|id| !id.is_empty()),
+    ) {
+        object.insert("update_id".to_string(), json!(id));
+    }
+
+    payload
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,7 +447,7 @@ mod tests {
     #[test]
     fn progress_reports_the_percentage_under_value() {
         let mut link = Link::new("2.2.0", "fwup", &ExtensionsConfig::default());
-        let message = link.progress(Stage::Updating, 42);
+        let message = link.progress(Stage::Updating, 42, None);
 
         assert_eq!(message.event, event::UPDATE_PROGRESS);
         assert_eq!(message.payload["value"], json!(42));
@@ -396,7 +459,7 @@ mod tests {
     #[test]
     fn a_reschedule_carries_the_delay() {
         let mut link = Link::new("2.2.0", "fwup", &ExtensionsConfig::default());
-        let message = link.rescheduled(15, "busy");
+        let message = link.rescheduled(15, "busy", None);
 
         assert_eq!(message.event, event::STATUS_UPDATE);
         assert_eq!(message.payload["status"], json!("rescheduled"));
@@ -411,11 +474,11 @@ mod tests {
         let mut link = Link::new("2.2.0", "fwup", &ExtensionsConfig::default());
 
         for asked in [0, 1, 4] {
-            let message = link.rescheduled(asked, "busy");
+            let message = link.rescheduled(asked, "busy", None);
             assert_eq!(message.payload["delay_for"], json!(5), "asked for {asked}");
         }
 
-        let message = link.rescheduled(5, "busy");
+        let message = link.rescheduled(5, "busy", None);
         assert_eq!(message.payload["delay_for"], json!(5));
     }
 
@@ -433,17 +496,227 @@ mod tests {
     #[test]
     fn the_join_topic_is_unqualified() {
         let mut link = Link::new("2.2.0", "fwup", &Default::default());
-        let join = link.join(&fwup_params());
+        let join = link.join(&fwup_params(), None, None);
 
         assert_eq!(join.topic, "device");
         assert_eq!(join.payload["update_tool"], "fwup");
         assert_eq!(join.payload["nerves_fw_uuid"], "abc-123");
     }
 
+    /// NervesHub keeps the inflight update of a device that joins saying what
+    /// it is downloading, and abandons it otherwise.
+    #[test]
+    fn a_join_mid_install_names_the_firmware_being_installed() {
+        let mut link = Link::new("2.2.0", "fwup", &Default::default());
+        let join = link.join(&fwup_params(), Some("def-456"), None);
+
+        assert_eq!(join.payload["currently_downloading_uuid"], "def-456");
+
+        // The running firmware is still the running firmware: the new one is
+        // going into the other slot.
+        assert_eq!(join.payload["nerves_fw_uuid"], "abc-123");
+    }
+
+    /// Left out rather than sent as `null`, as the ESP32 agent does. NervesHub
+    /// treats the two the same.
+    #[test]
+    fn an_idle_join_leaves_currently_downloading_uuid_out() {
+        let mut link = Link::new("2.2.0", "fwup", &Default::default());
+        let join = link.join(&fwup_params(), None, None);
+
+        assert!(
+            join.payload.get("currently_downloading_uuid").is_none(),
+            "an idle join sent {}",
+            join.payload
+        );
+        assert!(
+            join.payload.get("current_update_id").is_none(),
+            "an idle join sent {}",
+            join.payload
+        );
+    }
+
+    const UPDATE_ID: &str = "7f3c8e2a-5b1d-4c6e-9a0f-2d4b6c8e0a1f";
+
+    /// Mid-install, the join names the update as well as the firmware.
+    /// `currently_downloading_uuid` stays for NervesHubs that only read that.
+    #[test]
+    fn a_join_mid_install_names_the_update() {
+        let mut link = Link::new("2.2.0", "fwup", &Default::default());
+        let join = link.join(&fwup_params(), Some("def-456"), Some(UPDATE_ID));
+
+        assert_eq!(join.payload["current_update_id"], UPDATE_ID);
+        assert_eq!(join.payload["currently_downloading_uuid"], "def-456");
+    }
+
+    /// Installed and waiting for a reboot the application deferred: nothing is
+    /// downloading, but the device is still working on the update, and a join
+    /// without its id would have NervesHub abandon an update that worked.
+    #[test]
+    fn a_join_awaiting_a_reboot_names_the_update_and_no_download() {
+        let mut link = Link::new("2.2.0", "fwup", &Default::default());
+        let join = link.join(&fwup_params(), None, Some(UPDATE_ID));
+
+        assert_eq!(join.payload["current_update_id"], UPDATE_ID);
+        assert!(
+            join.payload.get("currently_downloading_uuid").is_none(),
+            "a join awaiting a reboot sent {}",
+            join.payload
+        );
+    }
+
+    /// An update from a NervesHub that sends no id: the join says what is
+    /// downloading, as it always did, and nothing about an id.
+    #[test]
+    fn a_join_mid_install_without_an_id_leaves_current_update_id_out() {
+        let mut link = Link::new("2.2.0", "fwup", &Default::default());
+
+        for id in [None, Some("")] {
+            let join = link.join(&fwup_params(), Some("def-456"), id);
+
+            assert_eq!(join.payload["currently_downloading_uuid"], "def-456");
+            assert!(
+                join.payload.get("current_update_id").is_none(),
+                "with {id:?} the join sent {}",
+                join.payload
+            );
+        }
+    }
+
+    /// Every report about an update, whatever it says, names the update.
+    #[test]
+    fn every_report_about_an_update_names_it() {
+        let mut link = Link::new("2.2.0", "fwup", &Default::default());
+
+        let reports = [
+            link.status("started", None, Some(UPDATE_ID)),
+            link.progress(Stage::Downloading, 5, Some(UPDATE_ID)),
+            link.progress(Stage::Updating, 100, Some(UPDATE_ID)),
+            link.status("completed", None, Some(UPDATE_ID)),
+            link.status("failed", Some("checksum mismatch"), Some(UPDATE_ID)),
+            link.status("ignored", Some("not now"), Some(UPDATE_ID)),
+            link.rescheduled(15, "busy", Some(UPDATE_ID)),
+        ];
+
+        for report in reports {
+            assert_eq!(
+                report.payload["update_id"], UPDATE_ID,
+                "{} {} did not name its update",
+                report.event, report.payload
+            );
+        }
+    }
+
+    /// The id rides alongside what each report already said, not instead of
+    /// any of it.
+    #[test]
+    fn naming_the_update_changes_nothing_else_in_a_report() {
+        let mut link = Link::new("2.2.0", "fwup", &Default::default());
+
+        let progress = link.progress(Stage::Updating, 42, Some(UPDATE_ID));
+        assert_eq!(progress.event, event::UPDATE_PROGRESS);
+        assert_eq!(progress.payload["value"], json!(42));
+        assert_eq!(progress.payload["stage"], json!("updating"));
+
+        let failed = link.status("failed", Some("no space"), Some(UPDATE_ID));
+        assert_eq!(failed.event, event::STATUS_UPDATE);
+        assert_eq!(failed.payload["status"], json!("failed"));
+        assert_eq!(failed.payload["reason"], json!("no space"));
+
+        let rescheduled = link.rescheduled(15, "busy", Some(UPDATE_ID));
+        assert_eq!(rescheduled.payload["status"], json!("rescheduled"));
+        assert_eq!(rescheduled.payload["delay_for"], json!(15));
+        assert_eq!(rescheduled.payload["reason"], json!("busy"));
+    }
+
+    /// With no id, a report leaves the key out rather than sending `null` or
+    /// `""`. NervesHub reads both as no id today, but a missing key is what an
+    /// older client sends, and is the one shape every server version expects.
+    #[test]
+    fn a_report_about_an_update_without_an_id_leaves_the_key_out() {
+        let mut link = Link::new("2.2.0", "fwup", &Default::default());
+
+        for id in [None, Some("")] {
+            let reports = [
+                link.status("started", None, id),
+                link.progress(Stage::Downloading, 5, id),
+                link.status("completed", None, id),
+                link.status("failed", Some("checksum mismatch"), id),
+                link.status("ignored", Some("not now"), id),
+                link.rescheduled(15, "busy", id),
+            ];
+
+            for report in reports {
+                assert!(
+                    report.payload.get("update_id").is_none(),
+                    "with {id:?}, {} sent {}",
+                    report.event,
+                    report.payload
+                );
+            }
+        }
+    }
+
+    fn update_push(payload: Value) -> Message {
+        Message {
+            join_ref: None,
+            reference: None,
+            topic: "device".into(),
+            event: "update".into(),
+            payload,
+        }
+    }
+
+    #[test]
+    fn an_update_carries_its_id() {
+        let mut link = Link::new("2.2.0", "fwup", &Default::default());
+
+        let push = update_push(json!({
+            "update_available": true,
+            "firmware_url": "https://example.test/f.fw",
+            "firmware_meta": { "uuid": "def-456" },
+            "update_id": UPDATE_ID,
+        }));
+
+        match link.handle(&push) {
+            Action::ApplyUpdate(update) => {
+                assert_eq!(update.update_id.as_deref(), Some(UPDATE_ID))
+            }
+            other => panic!("expected ApplyUpdate, got {other:?}"),
+        }
+    }
+
+    /// An older NervesHub sends no id. A newer one with no attempt to name
+    /// sends `null`. Neither is a reason not to install, and a malformed id is
+    /// not either: it is dropped and the update goes ahead without one.
+    #[test]
+    fn an_update_without_a_usable_id_is_still_an_update() {
+        let mut link = Link::new("2.2.0", "fwup", &Default::default());
+
+        for id in [None, Some(json!(null)), Some(json!("")), Some(json!(42))] {
+            let mut payload = json!({
+                "update_available": true,
+                "firmware_url": "https://example.test/f.fw",
+                "firmware_meta": { "uuid": "def-456" },
+            });
+
+            if let Some(id) = &id {
+                payload["update_id"] = id.clone();
+            }
+
+            match link.handle(&update_push(payload)) {
+                Action::ApplyUpdate(update) => {
+                    assert_eq!(update.update_id, None, "update_id {id:?}")
+                }
+                other => panic!("update_id {id:?}: expected ApplyUpdate, got {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn a_join_reply_carrying_an_update_is_acted_on() {
         let mut link = Link::new("2.2.0", "fwup", &Default::default());
-        let join = link.join(&fwup_params());
+        let join = link.join(&fwup_params(), None, None);
 
         let reply = Message {
             join_ref: join.join_ref.clone(),
@@ -455,7 +728,8 @@ mod tests {
                 "response": {
                     "update_available": true,
                     "firmware_url": "https://example.test/f.fw",
-                    "firmware_meta": { "uuid": "def-456" }
+                    "firmware_meta": { "uuid": "def-456" },
+                    "update_id": UPDATE_ID
                 }
             }),
         };
@@ -463,6 +737,7 @@ mod tests {
         match link.handle(&reply) {
             Action::Joined(update) => {
                 let update = update.expect("an update was offered at join");
+                assert_eq!(update.update_id.as_deref(), Some(UPDATE_ID));
                 assert_eq!(
                     update.firmware_meta.unwrap().uuid,
                     Some("def-456".to_string())
@@ -492,7 +767,7 @@ mod tests {
     #[test]
     fn a_closed_channel_asks_for_a_reconnect() {
         let mut link = Link::new("2.2.0", "fwup", &Default::default());
-        let _ = link.join(&fwup_params());
+        let _ = link.join(&fwup_params(), None, None);
 
         let close = Message {
             join_ref: None,

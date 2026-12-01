@@ -164,6 +164,15 @@ policy = "immediate"     # "immediate" | "ask" | "never"
 # Set to "reboot" where the agent already runs as root, or "systemctl reboot"
 # for an init system that wants to sequence its own shutdown.
 command = "sudo reboot"
+#
+# Where the agent remembers an installed update it has not rebooted into yet,
+# so that if the agent restarts before that reboot, its next join still tells
+# NervesHub which update the device is on. Without it NervesHub abandons the
+# update, and counts it as a failure, although it worked. The file carries the
+# kernel's boot ID and means nothing after a reboot, but it has to survive a
+# restart of the service, so not a systemd RuntimeDirectory, which is emptied
+# every time the service stops.
+# state_file = "/var/lib/nerves-hub-link-agent/awaiting-reboot.json"
 
 # ---------------------------------------------------------------------------
 # Extensions.

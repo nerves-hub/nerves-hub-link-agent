@@ -294,6 +294,7 @@ fn update(url: &str, uuid: &str) -> UpdatePayload {
         size: Some(FIRMWARE_BYTES as u64),
         checksum: None,
         deployment_id: None,
+        update_id: None,
     }
 }
 

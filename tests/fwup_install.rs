@@ -295,6 +295,7 @@ fn update(url: &str, contents: &[u8]) -> UpdatePayload {
         size: Some(contents.len() as u64),
         checksum: Some(format!("{:X}", Sha256::digest(contents))),
         deployment_id: None,
+        update_id: None,
     }
 }
 
