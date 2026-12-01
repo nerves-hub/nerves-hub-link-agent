@@ -49,6 +49,7 @@
 //! the protocol, and `examples/agent.toml` is an annotated configuration.
 
 pub mod agent;
+pub mod awaiting_reboot;
 pub mod config;
 pub mod error;
 pub mod extensions;
@@ -87,6 +88,32 @@ pub struct UpdatePayload {
     pub checksum: Option<String>,
     #[serde(default)]
     pub deployment_id: Option<i64>,
+    /// Which attempt at this update the server is making, a UUID.
+    ///
+    /// Sent back with every report about the update, and on join as
+    /// `current_update_id` while the device is still working on it, so that
+    /// NervesHub applies each report to the attempt it is about and never to a
+    /// newer one. Older NervesHubs don't send it, and then the reports leave it
+    /// out too. An empty string or anything that is not a string counts as no
+    /// id: the update is still worth installing without one.
+    #[serde(
+        default,
+        deserialize_with = "update_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub update_id: Option<String>,
+}
+
+fn update_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+
+    Ok(match value {
+        serde_json::Value::String(id) if !id.is_empty() => Some(id),
+        _ => None,
+    })
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]

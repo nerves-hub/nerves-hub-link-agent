@@ -185,3 +185,34 @@ out again. This matches what `nerves_hub_link` and the ESP32 agent send.
 The firmware download is its own HTTP connection, so a NervesHub restart
 doesn't interrupt it. A network outage can, and an interrupted download starts
 again from the beginning next time (see "Not implemented yet" in the README).
+
+### Naming the update
+
+NervesHub sends each update with an `update_id`, the ID of that attempt at the
+update. The agent sends it back:
+
+- in every report about the update: `update_progress`, and the `started`,
+  `completed`, `failed`, `ignored` and `rescheduled` status updates;
+- as `current_update_id` on every join of the `device` topic while the device
+  is still working on the update. That runs from applying it until the device
+  reboots into it, so it goes on after the install, through a reboot the
+  application defers (`reboot.policy` of `ask` or `never`).
+
+NervesHub applies a report that names an update to that update, and ignores it
+if the update is no longer the one in progress, so a late report can't land on
+a newer update. On join it keeps the named update open and abandons any other.
+Without `current_update_id`, a reconnect between the install and the reboot
+would have NervesHub abandon an update that worked and count it as a failure.
+
+The deferred reboot can outlast the agent: systemd restarts it after a crash,
+or someone restarts the service. So the agent writes the update's ID to
+`reboot.state_file` once the install completes, together with the kernel's boot
+ID, and a restarted agent reads it back and goes on naming the update. In any
+other boot the file is stale and the agent removes it. Starting another install
+removes it too, so an install that fails leaves nothing to name. Off Linux there
+is no boot ID to compare, so nothing is kept.
+
+`currently_downloading_uuid` still goes on joins during an install, for
+NervesHubs that only read that. A NervesHub that sends no `update_id` gets
+neither the key in reports nor `current_update_id` on join: the agent leaves
+them out rather than sending `null` or `""`.
