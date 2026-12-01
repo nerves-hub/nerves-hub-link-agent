@@ -17,6 +17,12 @@
 //! a reconnect that stayed quiet would lose the server's record of an install
 //! that is going fine. A join once the install is over has to say nothing.
 //!
+//! A NervesHub that names its updates (`update_id`) has every report name the
+//! update it is about, and every join name the update the device is still
+//! working on (`current_update_id`). That runs past the install, until the
+//! reboot into it: a join while the application defers that reboot has to name
+//! the update too, or NervesHub abandons an update that worked.
+//!
 //! The sandbox tool is what makes this runnable anywhere: it downloads,
 //! verifies and writes to a file, takes `install_duration_secs` to do it -- the
 //! window this test needs -- and its "reboot" is a log line.
@@ -48,19 +54,31 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// The firmware the fake server offers.
 const TARGET_UUID: &str = "22222222-2222-2222-2222-222222222222";
 
+/// The attempt the fake server names the update with, when it names it.
+const UPDATE_ID: &str = "7f3c8e2a-5b1d-4c6e-9a0f-2d4b6c8e0a1f";
+
 /// What the fake server saw, tagged with which connection saw it. The
 /// connection number is the whole point: the same events on connection 1 and
 /// connection 2 mean opposite things.
+///
+/// Every `Option<Value>` is a key exactly as sent: `None` when the key was left
+/// out, which is not the same as a `null`.
 #[derive(Debug, Clone, PartialEq)]
 enum Seen {
-    /// A join, and its `currently_downloading_uuid` exactly as sent: `None`
-    /// when the key was left out, which is not the same as a `null`.
-    Joined(usize, Option<serde_json::Value>),
-    Progress(usize),
+    /// A join: its `currently_downloading_uuid`, then its `current_update_id`.
+    Joined(usize, Option<serde_json::Value>, Option<serde_json::Value>),
+    /// A progress report, and the `update_id` it names.
+    Progress(usize, Option<serde_json::Value>),
     Dropped(usize),
     Rebooting(usize),
-    Status(usize, String),
+    /// A `status_update`: its `status`, and the `update_id` it names.
+    Status(usize, String, Option<serde_json::Value>),
 }
+
+/// What the test controller on the agent's socket was asked: the method, and
+/// the `update_id` among its params.
+#[derive(Debug, Clone, PartialEq)]
+struct Asked(String, Option<serde_json::Value>);
 
 /// When the fake server hangs up on the device's first connection.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -81,9 +99,9 @@ async fn the_agent_reconnects_while_an_install_is_still_running() {
 
     let (firmware_url, _http) = serve_file(&firmware).await;
     let (events, mut seen) = mpsc::unbounded_channel();
-    let ws_port = fake_nerveshub(firmware_url, events, HangUp::MidInstall).await;
+    let ws_port = fake_nerveshub(firmware_url, events, HangUp::MidInstall, Some(UPDATE_ID)).await;
 
-    let config = config(&work, ws_port, false);
+    let config = config(&work, ws_port, Device::default());
     let tool = Tool::build(&config.update_tool).expect("sandbox tool");
     let mut agent = Agent::new(config, "agent-test-01".into(), tool)
         .await
@@ -112,11 +130,11 @@ async fn the_agent_reconnects_while_an_install_is_still_running() {
     // The setup: joined, offered an update, started installing, lost the socket.
     // Nothing was installing at the first join, so it said nothing.
     assert!(
-        log.contains(&Seen::Joined(1, None)),
+        log.contains(&Seen::Joined(1, None, None)),
         "never joined idle on the first connection: {log:?}"
     );
     assert!(
-        log.contains(&Seen::Progress(1)),
+        log.contains(&Seen::Progress(1, Some(json!(UPDATE_ID)))),
         "the install never started, so nothing was interrupted: {log:?}"
     );
     assert!(
@@ -129,12 +147,15 @@ async fn the_agent_reconnects_while_an_install_is_still_running() {
     // "an install does not block the agent" actually means. An agent that only
     // rejoined once the tool was free would still pass a bare `contains`.
     //
-    // And it names the firmware it is installing, or NervesHub would abandon
-    // the update it has open for this one.
-    let rejoined =
-        position(&log, &Seen::Joined(2, Some(json!(TARGET_UUID)))).unwrap_or_else(|| {
-            panic!("never rejoined saying what it was installing after the socket dropped: {log:?}")
-        });
+    // And it names the firmware it is installing and the update installing
+    // it, or NervesHub would abandon the update it has open for this one.
+    let rejoined = position(
+        &log,
+        &Seen::Joined(2, Some(json!(TARGET_UUID)), Some(json!(UPDATE_ID))),
+    )
+    .unwrap_or_else(|| {
+        panic!("never rejoined saying what it was installing after the socket dropped: {log:?}")
+    });
 
     let finished = position(&log, &Seen::Rebooting(2))
         .unwrap_or_else(|| panic!("the install never reported finishing: {log:?}"));
@@ -157,6 +178,9 @@ async fn the_agent_reconnects_while_an_install_is_still_running() {
 /// Once an install has reported how it went, there is nothing left for
 /// NervesHub to keep open, and a rejoin that still named the firmware would
 /// keep the server's record of an update that is over.
+///
+/// From a NervesHub that doesn't name its updates, so there is no update to
+/// name either, and nothing is.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rejoin_after_a_finished_install_names_nothing() {
     let work = scratch("rejoin-after-install");
@@ -164,9 +188,9 @@ async fn a_rejoin_after_a_finished_install_names_nothing() {
 
     let (firmware_url, _http) = serve_file(&firmware).await;
     let (events, mut seen) = mpsc::unbounded_channel();
-    let ws_port = fake_nerveshub(firmware_url, events, HangUp::AfterInstall).await;
+    let ws_port = fake_nerveshub(firmware_url, events, HangUp::AfterInstall, None).await;
 
-    let config = config(&work, ws_port, false);
+    let config = config(&work, ws_port, Device::default());
     let tool = Tool::build(&config.update_tool).expect("sandbox tool");
     let mut agent = Agent::new(config, "agent-test-03".into(), tool)
         .await
@@ -174,10 +198,10 @@ async fn a_rejoin_after_a_finished_install_names_nothing() {
 
     let log = rejoin_after_install(&mut agent, &mut seen).await;
 
-    let completed = position(&log, &Seen::Status(1, "completed".into()))
+    let completed = position(&log, &Seen::Status(1, "completed".into(), None))
         .unwrap_or_else(|| panic!("never reported the install completing: {log:?}"));
 
-    let rejoined = position(&log, &Seen::Joined(2, None))
+    let rejoined = position(&log, &Seen::Joined(2, None, None))
         .unwrap_or_else(|| panic!("the rejoin still named the installed firmware: {log:?}"));
 
     assert!(
@@ -186,7 +210,9 @@ async fn a_rejoin_after_a_finished_install_names_nothing() {
     );
 }
 
-/// The same after an install that failed, which ends it as surely as success.
+/// The same after an install that failed, which ends it as surely as success,
+/// and with nothing installed there is no reboot to wait for: the update the
+/// failure named is not named again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rejoin_after_a_failed_install_names_nothing() {
     let work = scratch("rejoin-after-failure");
@@ -194,9 +220,13 @@ async fn a_rejoin_after_a_failed_install_names_nothing() {
 
     let (firmware_url, _http) = serve_file(&firmware).await;
     let (events, mut seen) = mpsc::unbounded_channel();
-    let ws_port = fake_nerveshub(firmware_url, events, HangUp::AfterInstall).await;
+    let ws_port = fake_nerveshub(firmware_url, events, HangUp::AfterInstall, Some(UPDATE_ID)).await;
 
-    let config = config(&work, ws_port, true);
+    let device = Device {
+        fail_installs: true,
+        ..Device::default()
+    };
+    let config = config(&work, ws_port, device);
     let tool = Tool::build(&config.update_tool).expect("sandbox tool");
     let mut agent = Agent::new(config, "agent-test-04".into(), tool)
         .await
@@ -204,11 +234,14 @@ async fn a_rejoin_after_a_failed_install_names_nothing() {
 
     let log = rejoin_after_install(&mut agent, &mut seen).await;
 
-    let failed = position(&log, &Seen::Status(1, "failed".into()))
-        .unwrap_or_else(|| panic!("never reported the install failing: {log:?}"));
+    let failed = position(
+        &log,
+        &Seen::Status(1, "failed".into(), Some(json!(UPDATE_ID))),
+    )
+    .unwrap_or_else(|| panic!("never reported the install failing: {log:?}"));
 
-    let rejoined = position(&log, &Seen::Joined(2, None))
-        .unwrap_or_else(|| panic!("the rejoin still named the failed firmware: {log:?}"));
+    let rejoined = position(&log, &Seen::Joined(2, None, None))
+        .unwrap_or_else(|| panic!("the rejoin still named the failed update: {log:?}"));
 
     assert!(
         failed < rejoined,
@@ -232,7 +265,7 @@ async fn rejoin_after_install(agent: &mut Agent, seen: &mut UnboundedReceiver<Se
     }
 
     assert!(
-        log.contains(&Seen::Joined(1, None)),
+        log.contains(&Seen::Joined(1, None, None)),
         "never joined idle on the first connection: {log:?}"
     );
 
@@ -260,7 +293,7 @@ fn reported_rebooting(event: &Seen) -> bool {
 }
 
 fn joined_again(event: &Seen) -> bool {
-    matches!(event, Seen::Joined(2, _))
+    matches!(event, Seen::Joined(2, _, _))
 }
 
 fn position(log: &[Seen], event: &Seen) -> Option<usize> {
@@ -273,10 +306,14 @@ fn position(log: &[Seen], event: &Seen) -> Option<usize> {
 /// Connection 1 offers the update and drops when `hang_up` says to. Every
 /// connection after that behaves: it accepts the join and says there is nothing
 /// to do, which is what a reconnecting device should find.
+///
+/// `update_id` is what the update is sent with: `None` is a NervesHub too old
+/// to name its updates.
 async fn fake_nerveshub(
     firmware_url: String,
     events: UnboundedSender<Seen>,
     hang_up: HangUp,
+    update_id: Option<&'static str>,
 ) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -319,13 +356,14 @@ async fn fake_nerveshub(
 
                             let downloading =
                                 message.payload.get("currently_downloading_uuid").cloned();
-                            let _ = events.send(Seen::Joined(connection, downloading));
+                            let working_on = message.payload.get("current_update_id").cloned();
+                            let _ = events.send(Seen::Joined(connection, downloading, working_on));
 
                             if connection == 1 {
                                 let update = Message::new(
                                     DEVICE_TOPIC,
                                     event::UPDATE,
-                                    update_payload(&firmware_url),
+                                    update_payload(&firmware_url, update_id),
                                 );
 
                                 let _ =
@@ -334,7 +372,8 @@ async fn fake_nerveshub(
                         }
 
                         event::UPDATE_PROGRESS => {
-                            let _ = events.send(Seen::Progress(connection));
+                            let named = message.payload.get("update_id").cloned();
+                            let _ = events.send(Seen::Progress(connection, named));
 
                             // The whole point of the fixture. Waiting for
                             // progress rather than sleeping means the install is
@@ -355,7 +394,8 @@ async fn fake_nerveshub(
                                 .to_string();
 
                             let ended = matches!(status.as_str(), "completed" | "failed");
-                            let _ = events.send(Seen::Status(connection, status));
+                            let named = message.payload.get("update_id").cloned();
+                            let _ = events.send(Seen::Status(connection, status, named));
 
                             if hang_up == HangUp::AfterInstall && connection == 1 && ended {
                                 let _ = events.send(Seen::Dropped(connection));
@@ -389,8 +429,8 @@ fn reply_ok(join: &Message) -> String {
     .unwrap()
 }
 
-fn update_payload(firmware_url: &str) -> serde_json::Value {
-    json!({
+fn update_payload(firmware_url: &str, update_id: Option<&str>) -> serde_json::Value {
+    let mut payload = json!({
         "update_available": true,
         "firmware_url": firmware_url,
         "firmware_meta": {
@@ -400,11 +440,37 @@ fn update_payload(firmware_url: &str) -> serde_json::Value {
             "platform": "sandbox",
             "architecture": "x86_64",
         },
-    })
+    });
+
+    if let Some(update_id) = update_id {
+        payload["update_id"] = json!(update_id);
+    }
+
+    payload
 }
 
-/// `fail_installs` has the sandbox fail every install before it downloads.
-fn config(work: &Path, ws_port: u16, fail_installs: bool) -> Config {
+/// How the device under test is set up.
+#[derive(Debug, Clone, Copy)]
+struct Device {
+    /// Have the sandbox fail every install before it downloads.
+    fail_installs: bool,
+    /// `updates.policy`. `ask` needs a [`controller`].
+    updates: &'static str,
+    /// `reboot.policy`. `ask` needs a [`controller`].
+    reboot: &'static str,
+}
+
+impl Default for Device {
+    fn default() -> Self {
+        Self {
+            fail_installs: false,
+            updates: "apply",
+            reboot: "immediate",
+        }
+    }
+}
+
+fn config(work: &Path, ws_port: u16, device: Device) -> Config {
     let toml = format!(
         r#"
 [server]
@@ -433,14 +499,18 @@ fail_installs = {fail_installs}
 socket = "{ipc}"
 
 [updates]
-# No controller is listening, and this test is not about asking one.
-policy = "apply"
+policy = "{updates}"
 
 [reboot]
-policy = "immediate"
+policy = "{reboot}"
+state_file = "{state_file}"
 "#,
         work_dir = work.join("sandbox").display(),
         ipc = work.join("agent.sock").display(),
+        fail_installs = device.fail_installs,
+        updates = device.updates,
+        reboot = device.reboot,
+        state_file = state_file(work).display(),
     );
 
     toml::from_str(&toml).expect("test config")
@@ -511,9 +581,9 @@ async fn a_successful_install_reports_started_and_completed() {
 
     let (firmware_url, _http) = serve_file(&firmware).await;
     let (events, mut seen) = mpsc::unbounded_channel();
-    let ws_port = fake_nerveshub(firmware_url, events, HangUp::Never).await;
+    let ws_port = fake_nerveshub(firmware_url, events, HangUp::Never, None).await;
 
-    let config = config(&work, ws_port, false);
+    let config = config(&work, ws_port, Device::default());
     let tool = Tool::build(&config.update_tool).expect("sandbox tool");
     let mut agent = Agent::new(config, "agent-test-02".into(), tool)
         .await
@@ -531,10 +601,12 @@ async fn a_successful_install_reports_started_and_completed() {
         }
     }
 
-    let started = position(&log, &Seen::Status(1, "started".into()))
+    // From a NervesHub that doesn't name its updates, so neither does a
+    // report: the key is left out, not sent empty.
+    let started = position(&log, &Seen::Status(1, "started".into(), None))
         .unwrap_or_else(|| panic!("never reported the install starting: {log:?}"));
 
-    let completed = position(&log, &Seen::Status(1, "completed".into()))
+    let completed = position(&log, &Seen::Status(1, "completed".into(), None))
         .unwrap_or_else(|| panic!("never reported the install completing: {log:?}"));
 
     let rebooting = position(&log, &Seen::Rebooting(1))
@@ -561,4 +633,363 @@ async fn a_successful_install_reports_started_and_completed() {
         "reported completion without installing anything: {}",
         installed.display()
     );
+}
+
+/// Every report about an update NervesHub named carries the name, so each one
+/// goes to the attempt it is about.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_report_about_an_update_names_it() {
+    let work = scratch("reports-name-the-update");
+    let firmware = write_firmware(&work);
+
+    let (firmware_url, _http) = serve_file(&firmware).await;
+    let (events, mut seen) = mpsc::unbounded_channel();
+    let ws_port = fake_nerveshub(firmware_url, events, HangUp::Never, Some(UPDATE_ID)).await;
+
+    let config = config(&work, ws_port, Device::default());
+    let tool = Tool::build(&config.update_tool).expect("sandbox tool");
+    let mut agent = Agent::new(config, "agent-test-05".into(), tool)
+        .await
+        .expect("agent");
+
+    let mut log = Vec::new();
+
+    tokio::select! {
+        outcome = agent.run() => panic!("the agent stopped: {outcome:?}"),
+
+        collected = tokio::time::timeout(PATIENCE, collect_until(&mut seen, &mut log, reported_rebooting)) => {
+            if collected.is_err() {
+                panic!("no reboot report within {PATIENCE:?}; got as far as {log:?}");
+            }
+        }
+    }
+
+    let named = Some(json!(UPDATE_ID));
+
+    assert!(
+        log.contains(&Seen::Status(1, "started".into(), named.clone())),
+        "never reported starting the update by name: {log:?}"
+    );
+    assert!(
+        log.contains(&Seen::Status(1, "completed".into(), named.clone())),
+        "never reported completing the update by name: {log:?}"
+    );
+
+    let progress: Vec<_> = log
+        .iter()
+        .filter(|seen| matches!(seen, Seen::Progress(..)))
+        .collect();
+
+    assert!(!progress.is_empty(), "no progress at all: {log:?}");
+
+    for seen in log.iter() {
+        if let Seen::Progress(_, id) | Seen::Status(_, _, id) = seen {
+            assert_eq!(
+                id, &named,
+                "a report that did not name its update: {seen:?}"
+            );
+        }
+    }
+}
+
+/// Declining an update is a report about it like any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn ignoring_an_update_names_it() {
+    let answer = json!({ "action": "ignore", "reason": "not now" });
+    let (log, asked) = decline("ignore-names-the-update", answer, "ignored").await;
+
+    assert!(
+        log.contains(&Seen::Status(1, "ignored".into(), Some(json!(UPDATE_ID)))),
+        "never reported ignoring the update by name: {log:?}"
+    );
+
+    // And the application was told which update it was deciding about.
+    assert_eq!(
+        asked,
+        vec![Asked("update_available".into(), Some(json!(UPDATE_ID)))]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rescheduling_an_update_names_it() {
+    let answer = json!({ "action": "reschedule", "delay_minutes": 10, "reason": "busy" });
+    let (log, _asked) = decline("reschedule-names-the-update", answer, "rescheduled").await;
+
+    assert!(
+        log.contains(&Seen::Status(
+            1,
+            "rescheduled".into(),
+            Some(json!(UPDATE_ID))
+        )),
+        "never reported rescheduling the update by name: {log:?}"
+    );
+}
+
+/// Have the application answer `update_available` with `answer`, and collect
+/// what NervesHub hears until the device reports `status`.
+async fn decline(
+    name: &str,
+    answer: serde_json::Value,
+    status: &'static str,
+) -> (Vec<Seen>, Vec<Asked>) {
+    let work = scratch(name);
+    let firmware = write_firmware(&work);
+
+    let (firmware_url, _http) = serve_file(&firmware).await;
+    let (events, mut seen) = mpsc::unbounded_channel();
+    let ws_port = fake_nerveshub(firmware_url, events, HangUp::Never, Some(UPDATE_ID)).await;
+
+    let device = Device {
+        updates: "ask",
+        ..Device::default()
+    };
+    let config = config(&work, ws_port, device);
+    let tool = Tool::build(&config.update_tool).expect("sandbox tool");
+    let mut agent = Agent::new(config, "agent-test-06".into(), tool)
+        .await
+        .expect("agent");
+
+    let (asks, mut asked) = mpsc::unbounded_channel();
+    controller(&work.join("agent.sock"), answer, json!({}), asks).await;
+
+    let mut log = Vec::new();
+    let reported = |event: &Seen| matches!(event, Seen::Status(_, s, _) if s == status);
+
+    tokio::select! {
+        outcome = agent.run() => panic!("the agent stopped: {outcome:?}"),
+
+        collected = tokio::time::timeout(PATIENCE, async {
+            while let Some(event) = seen.recv().await {
+                let done = reported(&event);
+                log.push(event);
+
+                if done {
+                    return;
+                }
+            }
+        }) => {
+            if collected.is_err() {
+                panic!("never reported {status} within {PATIENCE:?}; got as far as {log:?}");
+            }
+        }
+    }
+
+    // Declined, so nothing was installed and nothing is waiting for a reboot.
+    assert!(
+        !log.iter().any(|seen| matches!(seen, Seen::Progress(..))),
+        "installed an update it declined: {log:?}"
+    );
+
+    (log, drain(&mut asked))
+}
+
+/// The case `current_update_id` exists for. The install completed and the
+/// application put off the reboot, so the device is still on that update, and
+/// a reconnect in the meantime has to say so: a join that didn't would have
+/// NervesHub abandon an update that worked, and count it as a failure.
+///
+/// Nothing is downloading any more, so `currently_downloading_uuid` stays out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejoin_while_the_reboot_is_deferred_names_the_update() {
+    let work = scratch("rejoin-awaiting-reboot");
+    let (mut agent, _config, mut seen, mut asked) = install_and_defer(&work, "agent-test-07").await;
+
+    let log = rejoin_after_install(&mut agent, &mut seen).await;
+
+    let completed = position(
+        &log,
+        &Seen::Status(1, "completed".into(), Some(json!(UPDATE_ID))),
+    )
+    .unwrap_or_else(|| panic!("never reported the install completing: {log:?}"));
+
+    let rejoined = position(&log, &Seen::Joined(2, None, Some(json!(UPDATE_ID))))
+        .unwrap_or_else(|| panic!("the rejoin did not name the update awaiting a reboot: {log:?}"));
+
+    assert!(
+        completed < rejoined,
+        "rejoined before the install finished, so this proves nothing: {log:?}"
+    );
+
+    // The deferral this depends on, asked about by name.
+    assert!(
+        drain(&mut asked).contains(&Asked("reboot_request".into(), Some(json!(UPDATE_ID)))),
+        "the application was never asked to reboot into the update by name"
+    );
+}
+
+/// The same across a restart of the agent rather than a reconnect: systemd's
+/// `Restart=always`, a crash, an operator restarting the service. A new
+/// process installed nothing, and has only `reboot.state_file` to know the
+/// device is still on an update.
+///
+/// Linux only, because that is where there is a boot ID to tell a restart from
+/// a reboot. Anywhere else the agent keeps nothing across either.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_while_the_reboot_is_deferred_names_the_update() {
+    let work = scratch("restart-awaiting-reboot");
+    let (mut agent, config, mut seen, _asked) = install_and_defer(&work, "agent-test-08").await;
+
+    let _ = rejoin_after_install(&mut agent, &mut seen).await;
+
+    drop(agent);
+
+    assert!(
+        std::fs::read_to_string(state_file(&work))
+            .unwrap_or_default()
+            .contains(UPDATE_ID),
+        "the update awaiting a reboot was not written down"
+    );
+
+    // Same config, same fake NervesHub: this is connection 3, and a restarted
+    // agent's first join.
+    let tool = Tool::build(&config.update_tool).expect("sandbox tool");
+    let mut restarted = Agent::new(config, "agent-test-08".into(), tool)
+        .await
+        .expect("agent");
+
+    let mut log = Vec::new();
+    let joined = |event: &Seen| matches!(event, Seen::Joined(3, _, _));
+
+    tokio::select! {
+        outcome = restarted.run() => panic!("the agent stopped: {outcome:?}"),
+
+        collected = tokio::time::timeout(PATIENCE, async {
+            while let Some(event) = seen.recv().await {
+                let done = joined(&event);
+                log.push(event);
+
+                if done {
+                    return;
+                }
+            }
+        }) => {
+            if collected.is_err() {
+                panic!("the restarted agent never joined within {PATIENCE:?}; got {log:?}");
+            }
+        }
+    }
+
+    assert!(
+        log.contains(&Seen::Joined(3, None, Some(json!(UPDATE_ID)))),
+        "the restarted agent did not name the update awaiting a reboot: {log:?}"
+    );
+}
+
+/// An agent that installs an update named [`UPDATE_ID`], and whose
+/// application defers the reboot into it. The fake NervesHub hangs up once the
+/// install completes.
+///
+/// Hands back the agent's config too, for a test that restarts it.
+async fn install_and_defer(
+    work: &Path,
+    identifier: &str,
+) -> (
+    Agent,
+    Config,
+    UnboundedReceiver<Seen>,
+    UnboundedReceiver<Asked>,
+) {
+    let firmware = write_firmware(work);
+
+    // The firmware server is a spawned task and keeps serving after its handle
+    // is dropped, which is as long as this test needs it.
+    let (firmware_url, _http) = serve_file(&firmware).await;
+
+    let (events, seen) = mpsc::unbounded_channel();
+    let ws_port = fake_nerveshub(firmware_url, events, HangUp::AfterInstall, Some(UPDATE_ID)).await;
+
+    let device = Device {
+        reboot: "ask",
+        ..Device::default()
+    };
+    let config = config(work, ws_port, device);
+    let tool = Tool::build(&config.update_tool).expect("sandbox tool");
+    let agent = Agent::new(config.clone(), identifier.into(), tool)
+        .await
+        .expect("agent");
+
+    let (asks, asked) = mpsc::unbounded_channel();
+    let defer = json!({ "action": "defer", "delay_ms": 3_600_000, "reason": "operator present" });
+    controller(
+        &work.join("agent.sock"),
+        json!({ "action": "apply" }),
+        defer,
+        asks,
+    )
+    .await;
+
+    (agent, config, seen, asked)
+}
+
+/// A controller on the agent's socket, answering `update_available` with
+/// `update` and `reboot_request` with `reboot`, and passing on what it was
+/// asked.
+///
+/// Returns once the agent has welcomed it, so an update that arrives after
+/// this is asked about rather than decided by the no-controller fallback.
+async fn controller(
+    socket: &Path,
+    update: serde_json::Value,
+    reboot: serde_json::Value,
+    asked: UnboundedSender<Asked>,
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let stream = tokio::net::UnixStream::connect(socket)
+        .await
+        .expect("the agent's socket");
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+
+    let hello = json!({ "type": "hello", "name": "test", "role": "controller", "api": 1 });
+    write
+        .write_all(format!("{hello}\n").as_bytes())
+        .await
+        .unwrap();
+
+    let welcome = lines.next_line().await.unwrap().expect("a welcome");
+    assert!(welcome.contains("welcome"), "not welcomed: {welcome}");
+
+    tokio::spawn(async move {
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(frame) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+
+            if frame["type"] != "request" {
+                continue;
+            }
+
+            let method = frame["method"].as_str().unwrap_or_default().to_string();
+
+            let result = match method.as_str() {
+                "update_available" => update.clone(),
+                "reboot_request" => reboot.clone(),
+                _ => json!({}),
+            };
+
+            let _ = asked.send(Asked(method, frame["params"].get("update_id").cloned()));
+
+            let response = json!({ "type": "response", "id": frame["id"], "result": result });
+            let _ = write.write_all(format!("{response}\n").as_bytes()).await;
+        }
+    });
+}
+
+/// Everything received so far, without waiting for more.
+fn drain<T>(receiver: &mut UnboundedReceiver<T>) -> Vec<T> {
+    let mut drained = Vec::new();
+
+    while let Ok(item) = receiver.try_recv() {
+        drained.push(item);
+    }
+
+    drained
+}
+
+/// Where the agent keeps an update awaiting its reboot, in the test's own
+/// directory rather than the system's.
+fn state_file(work: &Path) -> PathBuf {
+    work.join("awaiting-reboot.json")
 }

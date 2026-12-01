@@ -216,6 +216,18 @@ pub struct Agent {
     /// Which tool this is. Static for the life of the process, and needed on
     /// every join, including the ones an install is holding the tool through.
     tool_name: &'static str,
+    /// The `update_id` of an update that installed and is waiting for its
+    /// reboot.
+    ///
+    /// The device is still working on that update until it reboots into it,
+    /// and says so on every join (`current_update_id`). Kept in
+    /// `reboot.state_file` as well, so a restart before the reboot says so
+    /// too. `None` once another update starts, and for an update sent without
+    /// an id.
+    awaiting_reboot: Option<String>,
+    /// This boot's ID, which is what makes `awaiting_reboot` safe to keep in a
+    /// file. `None` off Linux, where nothing is kept.
+    boot_id: Option<String>,
 }
 
 /// A running shell and the output still to be sent from it.
@@ -230,6 +242,10 @@ struct InstallSession {
     /// The firmware being installed, from the update that started it. Its UUID
     /// goes on every join until the install ends.
     firmware: FirmwareMeta,
+    /// The id NervesHub sent the update with. Every report about the install
+    /// carries it, and so does every join until the install ends -- and past
+    /// that, if it ends waiting for a reboot.
+    update_id: Option<String>,
     progress: mpsc::UnboundedReceiver<(Stage, u8)>,
     #[allow(clippy::type_complexity)]
     task: tokio::task::JoinHandle<(Tool, Result<crate::update_tool::Installed, Error>)>,
@@ -284,6 +300,18 @@ impl Agent {
         let join_params = firmware.as_ref().map(|f| tool.join_params(f));
         let tool_name = tool.name();
 
+        // An update this process did not install, but a previous one did in
+        // this boot, before something restarted the agent. The reboot it was
+        // waiting for has not happened, so the device is still on it.
+        let boot_id = crate::awaiting_reboot::boot_id();
+        let awaiting_reboot =
+            crate::awaiting_reboot::load(&config.reboot.state_file, boot_id.as_deref())
+                .map(|record| record.update_id);
+
+        if let Some(update_id) = &awaiting_reboot {
+            log::info!("update {update_id} is installed and still waiting for a reboot");
+        }
+
         Ok(Self {
             config,
             identifier,
@@ -302,6 +330,8 @@ impl Agent {
             firmware,
             join_params,
             tool_name,
+            awaiting_reboot,
+            boot_id,
         })
     }
 
@@ -390,8 +420,21 @@ impl Agent {
             .as_ref()
             .and_then(|install| install.firmware.uuid.clone());
 
+        // The update the device is still working on: the one installing, or
+        // the one installed and waiting for a reboot. Without it NervesHub
+        // abandons whatever update it has open for the device, and in the
+        // second case that is an update that worked.
+        let current_update_id = match &self.install {
+            Some(install) => install.update_id.clone(),
+            None => self.awaiting_reboot.clone(),
+        };
+
         transport
-            .send(&link.join(&join_params, currently_downloading.as_deref()))
+            .send(&link.join(
+                &join_params,
+                currently_downloading.as_deref(),
+                current_update_id.as_deref(),
+            ))
             .await?;
 
         let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(
@@ -573,9 +616,15 @@ impl Agent {
                 // and two of them borrowing `self.install` is two mutable
                 // borrows of the same field.
                 event = next_install_event(&mut self.install) => match event {
-                    InstallEvent::Progress { uuid, stage, percent } => {
+                    InstallEvent::Progress { uuid, update_id, stage, percent } => {
                         forward_progress(
-                            &mut link, &mut transport, &self.ipc, &uuid, stage, percent,
+                            &mut link,
+                            &mut transport,
+                            &self.ipc,
+                            &uuid,
+                            update_id.as_deref(),
+                            stage,
+                            percent,
                         )
                         .await?;
                     }
@@ -781,6 +830,7 @@ impl Agent {
                         firmware: meta.clone(),
                         size: update.size,
                         deployment_id: update.deployment_id,
+                        update_id: update.update_id.clone(),
                     },
                     self.config.updates.ask_timeout_secs,
                 )
@@ -802,7 +852,7 @@ impl Agent {
         match decided.decision {
             UpdateDecision::Ignore { reason } => {
                 transport
-                    .send(&link.status("ignored", Some(&reason)))
+                    .send(&link.status("ignored", Some(&reason), update.update_id.as_deref()))
                     .await?;
                 return Ok(());
             }
@@ -815,7 +865,7 @@ impl Agent {
                 // delay: the server sets `updates_blocked_until` from it, which
                 // is what makes a deferral visible instead of looking like a
                 // device gone quiet.
-                let message = link.rescheduled(delay_minutes, &reason);
+                let message = link.rescheduled(delay_minutes, &reason, update.update_id.as_deref());
                 transport.send(&message).await?;
 
                 // What was sent, which is not what was asked for when the
@@ -843,7 +893,9 @@ impl Agent {
         // is going to happen whether or not the socket is there to hear about
         // it, and a device that refused to update because it could not say so
         // would be worse off than one that updates quietly.
-        let _ = transport.send(&link.status("started", None)).await;
+        let _ = transport
+            .send(&link.status("started", None, update.update_id.as_deref()))
+            .await;
 
         // The install runs as a task.
         //
@@ -857,6 +909,13 @@ impl Agent {
             log::error!("asked to install while an install is already running");
             return Ok(());
         };
+
+        // Writing a new update into the other slot replaces whatever was
+        // waiting there for a reboot. That update is over, and the joins from
+        // here on are about this one.
+        self.forget_awaiting_reboot();
+
+        let update_id = update.update_id.clone();
 
         // The installer's callback is synchronous and everything that reports
         // progress is async, so the callback hands each report out through an
@@ -884,6 +943,7 @@ impl Agent {
 
         self.install = Some(InstallSession {
             firmware: meta,
+            update_id,
             progress,
             task,
         });
@@ -899,8 +959,8 @@ impl Agent {
         tool: Tool,
         result: Result<crate::update_tool::Installed, Error>,
     ) -> Result<(), Error> {
+        let update_id = self.install.take().and_then(|install| install.update_id);
         self.tool = Some(tool);
-        self.install = None;
 
         match result {
             Ok(installed) => {
@@ -930,10 +990,18 @@ impl Agent {
                 // until the device reconnects on the new firmware, which is a
                 // reboot away and reads as a stall in the meantime. The failure
                 // path has always reported itself; only success was silent.
-                let _ = transport.send(&link.status("completed", None)).await;
+                let _ = transport
+                    .send(&link.status("completed", None, update_id.as_deref()))
+                    .await;
 
                 if installed.reboot_required {
-                    self.settle_reboot(link, transport, &installed.firmware)
+                    // Until the reboot, which the application may put off for
+                    // as long as it likes, the device is still on this update.
+                    // Recorded before asking about the reboot, so a reconnect
+                    // or a restart while the question is open says so too.
+                    self.await_reboot(update_id.clone());
+
+                    self.settle_reboot(link, transport, &installed.firmware, update_id)
                         .await?;
                 }
             }
@@ -945,7 +1013,7 @@ impl Agent {
                 // report that cannot be delivered, and the reconnect reports
                 // whatever the device is actually running.
                 let _ = transport
-                    .send(&link.status("failed", Some(&e.to_string())))
+                    .send(&link.status("failed", Some(&e.to_string()), update_id.as_deref()))
                     .await;
 
                 self.ipc.broadcast(Event::UpdateFailed {
@@ -964,6 +1032,7 @@ impl Agent {
         link: &mut Link,
         transport: &mut Transport,
         firmware: &FirmwareMeta,
+        update_id: Option<String>,
     ) -> Result<(), Error> {
         let had_controller = self.ipc.has_controller().await;
 
@@ -972,6 +1041,7 @@ impl Agent {
                 .ask(
                     Method::RebootRequest {
                         firmware: firmware.clone(),
+                        update_id,
                     },
                     self.config.reboot.ask_timeout_secs.unwrap_or(30),
                 )
@@ -1016,6 +1086,46 @@ impl Agent {
         }
 
         Ok(())
+    }
+
+    /// Remember that the device is on `update_id` until it reboots.
+    ///
+    /// In memory for reconnects, and in `reboot.state_file` for a restart of
+    /// the agent. Neither is fatal to lose: the cost is NervesHub abandoning
+    /// an update that worked, which it did before the id existed.
+    fn await_reboot(&mut self, update_id: Option<String>) {
+        let Some(update_id) = update_id else {
+            // Sent without an id, so there is nothing to name on join.
+            return;
+        };
+
+        self.awaiting_reboot = Some(update_id.clone());
+
+        let Some(boot_id) = self.boot_id.clone() else {
+            log::debug!("no boot id, so update {update_id} is not kept across a restart");
+            return;
+        };
+
+        let path = &self.config.reboot.state_file;
+        let record = crate::awaiting_reboot::AwaitingReboot { update_id, boot_id };
+
+        if let Err(e) = crate::awaiting_reboot::save(path, &record) {
+            log::warn!(
+                "writing {}: {e}; a restart before the reboot will not name update {}",
+                path.display(),
+                record.update_id
+            );
+        }
+    }
+
+    fn forget_awaiting_reboot(&mut self) {
+        self.awaiting_reboot = None;
+
+        let path = &self.config.reboot.state_file;
+
+        if let Err(e) = crate::awaiting_reboot::clear(path) {
+            log::warn!("removing {}: {e}", path.display());
+        }
     }
 
     /// What passes for rebooting.
@@ -1069,10 +1179,13 @@ async fn forward_progress(
     transport: &mut Transport,
     ipc: &Ipc,
     uuid: &str,
+    update_id: Option<&str>,
     stage: Stage,
     percent: u8,
 ) -> Result<(), Error> {
-    transport.send(&link.progress(stage, percent)).await?;
+    transport
+        .send(&link.progress(stage, percent, update_id))
+        .await?;
 
     ipc.broadcast(Event::UpdateProgress { stage, percent });
 
@@ -1096,6 +1209,7 @@ async fn forward_progress(
 enum InstallEvent {
     Progress {
         uuid: String,
+        update_id: Option<String>,
         stage: Stage,
         percent: u8,
     },
@@ -1120,12 +1234,13 @@ async fn next_install_event(install: &mut Option<InstallSession>) -> InstallEven
     };
 
     let uuid = session.firmware.uuid_or_unknown().to_string();
+    let update_id = session.update_id.clone();
 
     tokio::select! {
         biased;
 
         Some((stage, percent)) = session.progress.recv() => {
-            InstallEvent::Progress { uuid, stage, percent }
+            InstallEvent::Progress { uuid, update_id, stage, percent }
         }
 
         finished = &mut session.task => InstallEvent::Finished(Box::new(finished)),

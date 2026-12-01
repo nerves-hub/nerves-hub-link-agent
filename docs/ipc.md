@@ -92,8 +92,14 @@ Only the controller receives these.
 {"type":"request","id":"a1","method":"update_available","params":{
   "firmware":{"uuid":"91be...","version":"1.5.0","product":"gateway","platform":"rpi4","architecture":"arm"},
   "size":41127936,
-  "deployment_id":42}}
+  "deployment_id":42,
+  "update_id":"7f3c8e2a-5b1d-4c6e-9a0f-2d4b6c8e0a1f"}}
 ```
+
+`update_id` is the ID NervesHub gave this attempt at the update, for an
+application that keeps its own record of updates. The agent names the update
+with it in everything it tells NervesHub about it. It is left out when NervesHub
+is too old to send one.
 
 ```json
 {"type":"response","id":"a1","result":{"action":"reschedule","delay_minutes":10,"reason":"cycle in progress"}}
@@ -119,7 +125,8 @@ Sent once the update is installed and staged, before rebooting into it.
 
 ```json
 {"type":"request","id":"a2","method":"reboot_request","params":{
-  "firmware":{"uuid":"91be...","version":"1.5.0"}}}
+  "firmware":{"uuid":"91be...","version":"1.5.0"},
+  "update_id":"7f3c8e2a-5b1d-4c6e-9a0f-2d4b6c8e0a1f"}}
 ```
 
 ```json
@@ -131,6 +138,11 @@ Sent once the update is installed and staged, before rebooting into it.
 still be in the middle of something it cannot be interrupted during, and
 conflating the two forces it to refuse the download in order to protect the
 reboot. Deferral is bounded by `reboot.max_defer_secs`.
+
+Until the device reboots into the update, the agent tells NervesHub on every
+reconnect that it is still on it, including across a restart of the agent (see
+[connecting.md](connecting.md#naming-the-update)). A deferral costs the update
+nothing.
 
 ### `identify`
 

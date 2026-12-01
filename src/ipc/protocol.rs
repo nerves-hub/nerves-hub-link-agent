@@ -121,14 +121,24 @@ pub enum Method {
 
     // ---- agent → application (controller only) ----
     /// NervesHub has an update. Answered with [`Response::Update`].
+    ///
+    /// `update_id` is the id NervesHub sent the update with, for an
+    /// application that keeps its own record of updates. Left out when there
+    /// isn't one.
     UpdateAvailable {
         firmware: FirmwareMeta,
         size: Option<u64>,
         deployment_id: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        update_id: Option<String>,
     },
     /// The update is installed and needs a reboot to take effect. Answered
-    /// with [`Response::Reboot`].
-    RebootRequest { firmware: FirmwareMeta },
+    /// with [`Response::Reboot`]. `update_id` as for `UpdateAvailable`.
+    RebootRequest {
+        firmware: FirmwareMeta,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        update_id: Option<String>,
+    },
     /// An operator pressed Identify in the web UI. Blink something.
     Identify,
 }
@@ -286,6 +296,42 @@ mod tests {
                     reason: "cycle in progress".into(),
                 }),
             }
+        );
+    }
+
+    /// The id rides along when there is one, and is left out when there isn't.
+    #[test]
+    fn update_available_names_the_update_when_it_can() {
+        let firmware = FirmwareMeta {
+            uuid: Some("91be".into()),
+            version: Some("1.5.0".into()),
+            product: None,
+            platform: None,
+            architecture: None,
+        };
+
+        let named = serde_json::to_value(Method::UpdateAvailable {
+            firmware: firmware.clone(),
+            size: Some(1),
+            deployment_id: Some(42),
+            update_id: Some("7f3c8e2a-5b1d-4c6e-9a0f-2d4b6c8e0a1f".into()),
+        })
+        .unwrap();
+
+        assert_eq!(
+            named["params"]["update_id"],
+            "7f3c8e2a-5b1d-4c6e-9a0f-2d4b6c8e0a1f"
+        );
+
+        let unnamed = serde_json::to_value(Method::RebootRequest {
+            firmware,
+            update_id: None,
+        })
+        .unwrap();
+
+        assert!(
+            unnamed["params"].get("update_id").is_none(),
+            "sent {unnamed}"
         );
     }
 
