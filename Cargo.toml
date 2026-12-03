@@ -108,8 +108,7 @@ hyper-rustls = { version = "0.27", default-features = false, features = [
 ] }
 http-body-util = "0.1"
 bytes = "1"
-# killpg, for support scripts. Already in the tree several times over; named
-# here because the agent now calls it.
+# getgrnam_r, to resolve ipc.group.
 libc = "0.2"
 portable-pty = "0.9"
 

@@ -66,12 +66,10 @@ impl Ipc {
     /// start until someone deletes a file is a bad trade for a device in the
     /// field, and the socket is not a lock.
     ///
-    /// The socket is bound under a temporary name, given its mode and group
-    /// there, and only then renamed into place. Its permissions are the whole
-    /// of its access control, and binding straight to `path` left it open to
-    /// whatever the umask allowed until the `chmod` that followed -- and to
-    /// the wrong group for good, since `group` was read from the config and
-    /// never applied.
+    /// The socket is bound inside a private directory, given its mode and
+    /// group there, and only then renamed into place, so it is never reachable
+    /// with umask-derived permissions or the agent's own group. A `group` that
+    /// does not resolve, or that the agent may not chown to, is an error.
     pub async fn bind(
         path: &Path,
         mode: u32,
@@ -86,36 +84,32 @@ impl Ipc {
         // exist stops the agent with nothing left behind.
         let gid = group.map(gid_of).transpose()?;
 
-        let staging = staging_path(path);
+        let staging = Staging::create(path)?;
 
-        // Left by an agent killed between the bind and the rename.
-        let _ = std::fs::remove_file(&staging);
-
-        let listener = UnixListener::bind(&staging)
+        // Listening from here on, which is why it happens where nothing else
+        // can reach: a connection made before the mode was final would sit in
+        // the backlog and be served after the rename.
+        let listener = UnixListener::bind(&staging.socket)
             .map_err(|e| Error::Ipc(format!("binding {}: {e}", path.display())))?;
 
-        let prepared = set_mode(&staging, mode).and_then(|()| match gid {
-            Some(gid) => std::os::unix::fs::chown(&staging, None, Some(gid)).map_err(|e| {
+        if let Some(gid) = gid {
+            std::os::unix::fs::chown(&staging.socket, None, Some(gid)).map_err(|e| {
                 Error::Ipc(format!(
                     "giving {} to group {}: {e}",
                     path.display(),
                     group.unwrap_or_default()
                 ))
-            }),
-            None => Ok(()),
-        });
+            })?;
+        }
+
+        set_mode(&staging.socket, mode)?;
 
         // The rename replaces a stale socket from a killed agent in the same
         // step, so there is no moment with nothing at `path` either.
-        let placed = prepared.and_then(|()| {
-            std::fs::rename(&staging, path)
-                .map_err(|e| Error::Ipc(format!("placing {}: {e}", path.display())))
-        });
+        std::fs::rename(&staging.socket, path)
+            .map_err(|e| Error::Ipc(format!("placing {}: {e}", path.display())))?;
 
-        if let Err(e) = placed {
-            let _ = std::fs::remove_file(&staging);
-            return Err(e);
-        }
+        drop(staging);
 
         let (events, _) = tokio::sync::broadcast::channel(64);
         let (commands, command_rx) = mpsc::channel(8);
@@ -463,13 +457,45 @@ async fn write_line(
     Ok(())
 }
 
-/// Where the socket is bound before it is renamed into place: beside the real
-/// one, so the rename cannot cross a filesystem.
-fn staging_path(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.binding", std::process::id()));
+/// A directory only the agent can enter, to bind the socket in.
+///
+/// Beside the real socket, so the rename out of it cannot cross a filesystem.
+/// Removed when dropped, with whatever is still in it.
+struct Staging {
+    directory: PathBuf,
+    socket: PathBuf,
+}
 
-    path.with_file_name(name)
+impl Staging {
+    fn create(path: &Path) -> Result<Self, Error> {
+        use std::os::unix::fs::DirBuilderExt;
+
+        // A short name of its own, not one built on the socket's: a socket
+        // path has about a hundred bytes to fit in.
+        let directory = path
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join(format!(".bind-{}", std::process::id()));
+
+        // Left by an agent killed part-way through, whose pid this one has.
+        let _ = std::fs::remove_dir_all(&directory);
+
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .map_err(|e| Error::Ipc(format!("creating {}: {e}", directory.display())))?;
+
+        Ok(Self {
+            socket: directory.join("s"),
+            directory,
+        })
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
 }
 
 /// The gid for `ipc.group`: a group name, or a number.
@@ -509,7 +535,15 @@ fn gid_of(group: &str) -> Result<u32, Error> {
             (libc::ERANGE, _) if buffer.len() < 1024 * 1024 => {
                 buffer.resize(buffer.len() * 4, 0);
             }
-            _ => return Err(unknown()),
+            (0, None) => return Err(unknown()),
+            // The lookup itself failed, which is not the same as the group
+            // not being there and should not send anyone looking for it.
+            (status, _) => {
+                return Err(Error::Ipc(format!(
+                    "looking up ipc.group {group:?}: {}",
+                    std::io::Error::from_raw_os_error(status)
+                )))
+            }
         }
     }
 }
@@ -531,9 +565,8 @@ mod bind_tests {
         Arc::new(Mutex::new(Shared::default()))
     }
 
-    /// `group` was documented as half of the socket's access control and was
-    /// never applied. The test process's own group is the one group it is
-    /// certain to be allowed to give a file to.
+    /// The test process's own group is the one group it is certain to be
+    /// allowed to give a file to.
     #[tokio::test]
     async fn the_socket_gets_its_mode_and_group() {
         let dir = tempfile::tempdir().unwrap();
@@ -551,7 +584,7 @@ mod bind_tests {
         assert_eq!(metadata.permissions().mode() & 0o777, 0o660);
         assert_eq!(metadata.gid(), gid);
 
-        // Nothing but the socket: the name it was bound under is gone.
+        // Nothing but the socket: the directory it was bound in is gone.
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
