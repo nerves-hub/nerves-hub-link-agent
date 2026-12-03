@@ -237,7 +237,7 @@ That logs the URL it dials and every frame in both directions.
 | TLS handshake failure | A certificate the system trust store does not verify. Use `ca_certificate` for an internal CA. With a client certificate, also a server that rejected it: NervesHub answers a certificate it cannot place with a handshake alert, not with a 401. Check that the CA is registered and that both certificates carry their key identifiers. |
 | `identity: pkcs11: …` at startup | The agent could not reach the key, and says which step failed: loading the module, finding the token, logging in, or finding the key. A private key is only visible after login, so "no private key matches" with the right label usually means a wrong or missing PIN. |
 | connects, then closes immediately | Usually a proxy that dropped the `Upgrade` header, or a `heartbeat_interval_secs` above the server's socket timeout. |
-| connects, but no device in the UI | It connected under an identifier you did not expect. Check what `identity.identifier` resolved to — the agent logs it at startup. With a client certificate it is the certificate's common name. |
+| connects, but no device in the UI | It connected under an identifier you did not expect. Check what `identity.identifier` resolved to. The agent logs it at startup. With a client certificate it is the certificate's common name. |
 
 ## Firmware downloads
 

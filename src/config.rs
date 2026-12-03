@@ -402,8 +402,8 @@ impl std::fmt::Debug for Identity {
     }
 }
 
-/// A `pkcs11:` URI with any `pin-value` blanked.
-fn without_pin(value: &str) -> String {
+/// A `pkcs11:` URI with any `pin-value` blanked, for anything that is printed.
+pub(crate) fn without_pin(value: &str) -> String {
     const PIN: &str = "pin-value=";
 
     let Some(start) = value.find(PIN) else {

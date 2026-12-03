@@ -88,6 +88,9 @@ fn pin(uri: &Uri, config: &Pkcs11Config) -> Result<Option<AuthPin>, Error> {
 
 fn pin_text(uri: &Uri, config: &Pkcs11Config) -> Result<Option<String>, Error> {
     let read = |path: &Path| {
+        // With the key in the token, this is the one secret left on disk.
+        super::warn_if_readable_by_others(path, "HSM PIN");
+
         std::fs::read_to_string(path)
             .map(|pin| pin.trim_end_matches(['\n', '\r']).to_string())
             .map_err(|e| refuse(format!("reading the PIN from {}: {e}", path.display())))
@@ -344,6 +347,8 @@ fn key_kind(session: &Session, key: ObjectHandle) -> Result<KeyKind, Error> {
 /// The token, and the session on it.
 struct Token {
     module: Pkcs11,
+    /// Where the token was at startup, for the log. A new session looks it
+    /// up again.
     slot: Slot,
     pin: Option<AuthPin>,
     uri: Uri,
@@ -379,7 +384,10 @@ impl Token {
         // alternative is an agent that cannot reconnect until it is restarted.
         log::warn!("pkcs11: signing failed ({first}); opening a new session");
 
-        let reopened = open_session(&self.module, self.slot, self.pin.as_ref())
+        // The slot is looked for again, not remembered. A token that was
+        // unplugged and put back often comes back on a different one.
+        let reopened = find_slot(&self.module, &self.uri)
+            .and_then(|slot| open_session(&self.module, slot, self.pin.as_ref()))
             .and_then(|session| {
                 let key = find_object(&session, &self.uri, ObjectClass::PRIVATE_KEY)?;
                 Ok((session, key))
@@ -514,9 +522,9 @@ impl Signer for TokenSigner {
             }
 
             S::RSA_PSS_SHA256 | S::RSA_PSS_SHA384 | S::RSA_PSS_SHA512 => {
-                // TLS fixes the salt at the length of the hash. Through
-                // `usize`, because a `CK_ULONG` is 32 bits on a 32-bit device
-                // and 64 on the machine this was written on.
+                // TLS fixes the salt at the length of the hash. Converted
+                // with a check, because the width of `CK_ULONG` depends on
+                // the target: 32 bits on a 32-bit device.
                 let salt = cryptoki::types::Ulong::try_from(hash.digest.len())
                     .map_err(|e| rustls::Error::General(format!("pkcs11: salt length: {e}")))?;
 

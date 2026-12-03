@@ -240,7 +240,7 @@ async fn the_download_client_presents_no_certificate() {
     );
     let private_key = support::write(work.path(), "device-key.pem", &key.serialize_pem());
 
-    let (port, _reports) = support::server(&server_ca, &device_ca, TLS13).await;
+    let (port, mut reports) = support::server(&server_ca, &device_ca, TLS13).await;
 
     let config = support::config(
         work.path(),
@@ -253,12 +253,32 @@ async fn the_download_client_presents_no_certificate() {
         ),
     );
 
-    // The server demands a certificate, so a client that has none to give is
-    // turned away. That it is turned away is the evidence.
     let http = nerves_hub_link_agent::http::Client::new(&config).unwrap();
-
-    assert!(http
+    let _ = http
         .get(&format!("https://localhost:{port}/firmware.fw"))
+        .await;
+
+    // The server reports every connection whose TLS handshake it accepted,
+    // and it accepts none without a certificate. The request failing is not
+    // the evidence: it is not a websocket upgrade and would fail either way.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), reports.recv())
+            .await
+            .is_err(),
+        "the download client completed a handshake that needs a client certificate"
+    );
+
+    // And the same server, asked the same way by the socket's configuration,
+    // does report one. Without this the assertion above would also pass
+    // against a server that reported nothing at all.
+    let client = ClientIdentity::load(&config.identity).unwrap().unwrap();
+    let tls = tls::socket_config(&config, Some(&client)).unwrap();
+    let _transport = Transport::connect(&config, "device-1234", Some(tls))
         .await
-        .is_err());
+        .unwrap();
+
+    assert_eq!(
+        seen(&mut reports).await.common_name.as_deref(),
+        Some("device-1234")
+    );
 }

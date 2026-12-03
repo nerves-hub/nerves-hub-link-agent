@@ -77,6 +77,10 @@ impl ClientIdentity {
         let chain = certificates(certificate, pkcs11)?;
         let key = signing_key(private_key, pkcs11)?;
 
+        // The setting as it may be printed. A `pkcs11:` URI can carry the PIN,
+        // and an error from here goes to the log.
+        let certificate = crate::config::without_pin(certificate);
+
         let leaf = chain
             .first()
             .ok_or_else(|| Error::Identity(format!("{certificate} holds no certificate")))?;
@@ -133,6 +137,7 @@ fn certificates(
         return token_certificate(source, pkcs11).map(|certificate| vec![certificate]);
     }
 
+    // A path by here, so there is no PIN in it to keep out of the message.
     let refuse = |why: String| Error::Identity(format!("certificate {source}: {why}"));
 
     let pem = std::fs::read(source).map_err(|e| refuse(e.to_string()))?;
@@ -166,12 +171,17 @@ fn signing_key(source: &str, pkcs11: &Pkcs11Config) -> Result<Arc<dyn SigningKey
 }
 
 /// Say so when a key file can be read by more than its owner.
+fn warn_if_exposed(path: &Path) {
+    warn_if_readable_by_others(path, "private key");
+}
+
+/// Say so when a secret on disk can be read by more than its owner.
 ///
 /// A warning and not a refusal, for the reason the config file gets one: a
 /// device that stops connecting over a file mode is worse off than one that
 /// has been told. The group is included here, where it is not for the config,
-/// because nothing but the agent has a reason to read this file.
-fn warn_if_exposed(path: &Path) {
+/// because nothing but the agent has a reason to read these.
+pub(crate) fn warn_if_readable_by_others(path: &Path, what: &str) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -182,7 +192,7 @@ fn warn_if_exposed(path: &Path) {
 
         if metadata.permissions().mode() & 0o077 != 0 {
             log::warn!(
-                "{} is this device's private key and is readable by more than its owner \
+                "{} is this device's {what} and is readable by more than its owner \
                  (mode {:o}); make it 0600",
                 path.display(),
                 metadata.permissions().mode() & 0o777
@@ -191,7 +201,7 @@ fn warn_if_exposed(path: &Path) {
     }
 
     #[cfg(not(unix))]
-    let _ = path;
+    let _ = (path, what);
 }
 
 #[cfg(feature = "pkcs11")]
