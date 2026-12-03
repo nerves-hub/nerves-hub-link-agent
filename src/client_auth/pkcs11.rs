@@ -514,11 +514,16 @@ impl Signer for TokenSigner {
             }
 
             S::RSA_PSS_SHA256 | S::RSA_PSS_SHA384 | S::RSA_PSS_SHA512 => {
-                // TLS fixes the salt at the length of the hash.
+                // TLS fixes the salt at the length of the hash. Through
+                // `usize`, because a `CK_ULONG` is 32 bits on a 32-bit device
+                // and 64 on the machine this was written on.
+                let salt = cryptoki::types::Ulong::try_from(hash.digest.len())
+                    .map_err(|e| rustls::Error::General(format!("pkcs11: salt length: {e}")))?;
+
                 let parameters = PkcsPssParams {
                     hash_alg: hash.mechanism,
                     mgf: hash.mgf,
-                    s_len: (hash.digest.len() as u64).into(),
+                    s_len: salt,
                 };
 
                 self.token
