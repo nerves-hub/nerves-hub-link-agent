@@ -25,6 +25,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let config = Config::from_toml(&std::fs::read_to_string(&path)?)?;
 
+    if world_readable(&path) {
+        log::warn!(
+            "{} holds this device's credentials and can be read by every user on it; \
+             make it 0640, owned by root with the agent's group",
+            path.display()
+        );
+    }
+
     // Everything that can fail on a misconfiguration fails here, before a
     // connection exists: a bad identifier, a missing fwup, a device path that
     // is not what it should be. A device that gets as far as joining should be
@@ -103,6 +111,19 @@ fn syslog_priority(level: log::Level) -> u8 {
     }
 }
 
+/// Whether accounts other than the owner and group can read `path`.
+///
+/// Not fatal. A development config in a checkout is 0644 and should stay
+/// usable, and a device that stopped updating over a file mode would be a
+/// worse outcome than the one being warned about.
+fn world_readable(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::metadata(path)
+        .map(|metadata| metadata.permissions().mode() & 0o004 != 0)
+        .unwrap_or(false)
+}
+
 fn config_path() -> PathBuf {
     let mut args = std::env::args().skip(1);
 
@@ -122,6 +143,23 @@ fn config_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_config_others_can_read_is_noticed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        std::fs::write(&path, "").unwrap();
+
+        let chmod = |mode| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
+
+        chmod(0o644).unwrap();
+        assert!(world_readable(&path));
+
+        chmod(0o640).unwrap();
+        assert!(!world_readable(&path));
+    }
 
     /// The numbers are systemd's, not ours: journald reads them off the `<N>`
     /// prefix, and the logging extension turns them back into the level
