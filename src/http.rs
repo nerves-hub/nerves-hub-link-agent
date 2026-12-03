@@ -52,7 +52,7 @@ use crate::error::Error;
 /// that a loop is an error rather than a hang.
 const MAX_REDIRECTS: usize = 10;
 
-/// The most a JSON response may hold. See [`Response::json`].
+/// The most a JSON response may hold; [`Response::json`] fails past it.
 const MAX_JSON_BYTES: usize = 64 * 1024;
 
 type Connector = hyper_rustls::HttpsConnector<HttpConnector>;
@@ -277,12 +277,31 @@ impl Response {
 
     /// The whole body, parsed as JSON. Only for responses known to be small —
     /// firmware goes through [`Response::chunk`].
+    ///
+    /// Fails if the body is larger than [`MAX_JSON_BYTES`], or has not all
+    /// arrived within one stall timeout of this being called. The second
+    /// limit is on the whole body, where a download's is on each part of it:
+    /// a server sending a byte at a time never stalls, and callers await this
+    /// from the session loop.
     pub async fn json(mut self) -> Result<serde_json::Value, Error> {
-        // A chunk at a time rather than `collect`, so a lookup whose server
-        // goes quiet stalls out the same way a download does.
+        let deadline = tokio::time::Instant::now() + self.stall;
         let mut body = Vec::new();
 
-        while let Some(chunk) = self.chunk().await? {
+        loop {
+            let chunk = match tokio::time::timeout_at(deadline, self.chunk()).await {
+                Ok(Ok(Some(chunk))) => chunk,
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    return Err(Error::Download(format!(
+                        "{} took more than {:?} to send {} bytes of JSON",
+                        self.host,
+                        self.stall,
+                        body.len()
+                    )))
+                }
+            };
+
             // The stall timeout stops a server that goes quiet. This stops
             // one that does not: the body is held in memory, and nothing the
             // agent asks for as JSON is more than a few hundred bytes.
@@ -601,8 +620,8 @@ mod tests {
         );
     }
 
-    /// The geo lookup goes to a plain-http service by default, so what answers
-    /// is whatever is on the path, and it used to be read until it stopped.
+    /// The geo lookup goes to a plain-http service by default, so whatever is
+    /// on the path can answer, with as much as it likes.
     #[tokio::test]
     async fn a_json_body_that_does_not_end_is_given_up_on() {
         let url = server(|mut socket| async move {
@@ -629,6 +648,47 @@ mod tests {
             .await
             .expect_err("an endless body is not JSON");
 
-        assert!(error.to_string().contains("more than"), "{error}");
+        assert!(
+            matches!(&error, Error::Download(m) if m.starts_with("127.0.0.1")
+                && m.contains(&format!("more than {MAX_JSON_BYTES} bytes"))),
+            "got: {error}"
+        );
+    }
+
+    /// Or as slowly as it likes. A byte at a time never trips the stall
+    /// timeout, which restarts with every chunk.
+    #[tokio::test]
+    async fn a_json_body_that_trickles_is_given_up_on() {
+        let url = server(|mut socket| async move {
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n")
+                .await;
+
+            // Well inside the stall timeout each time, for far longer than it.
+            for _ in 0..200 {
+                if socket.write_all(b"1\r\n \r\n").await.is_err() {
+                    break;
+                }
+
+                tokio::time::sleep(STALL / 5).await;
+            }
+        })
+        .await;
+
+        let started = Instant::now();
+
+        let error = client()
+            .get(&url)
+            .await
+            .unwrap()
+            .json()
+            .await
+            .expect_err("a body that never finishes is not JSON");
+
+        assert!(
+            matches!(&error, Error::Download(m) if m.contains("took more than")),
+            "got: {error}"
+        );
+        assert!(started.elapsed() < STALL * 4, "{:?}", started.elapsed());
     }
 }
