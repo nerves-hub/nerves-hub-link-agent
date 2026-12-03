@@ -18,6 +18,9 @@
 //! them and reqwest did, so this is the one behaviour that had to be rebuilt
 //! rather than merely rewired.
 //!
+//! One kind is refused: from `https` to anything else. A download that began
+//! over TLS stays there.
+//!
 //! # Timeouts
 //!
 //! hyper has none of its own, so a download on a connection that died without
@@ -146,7 +149,21 @@ impl Client {
                 return Ok(response);
             };
 
-            uri = resolve(&uri, location)?;
+            let target = resolve(&uri, location)?;
+
+            // A redirect is the server's to choose, and one that leaves TLS
+            // hands the rest of the transfer to whatever is on the path --
+            // having been sent there by a response that was itself
+            // authenticated, which is what makes it worth refusing.
+            if leaves_tls(&uri, &target) {
+                return Err(Error::Download(format!(
+                    "{} redirected from https to plain http on {}, which is not followed",
+                    uri.host().unwrap_or("the server"),
+                    target.host().unwrap_or("another server")
+                )));
+            }
+
+            uri = target;
             log::debug!("following redirect to {uri}");
         }
 
@@ -335,6 +352,11 @@ fn redirect_target(response: &Response) -> Option<&str> {
     redirect.then(|| response.headers.get(LOCATION)?.to_str().ok())?
 }
 
+/// Whether following `to` from `from` would give up TLS.
+fn leaves_tls(from: &Uri, to: &Uri) -> bool {
+    from.scheme_str() == Some("https") && to.scheme_str() != Some("https")
+}
+
 /// Resolve a `Location` against the request it answered.
 ///
 /// Written out rather than reached for from the `url` crate, which pulls idna
@@ -375,6 +397,27 @@ fn resolve(base: &Uri, location: &str) -> Result<Uri, Error> {
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
+
+    #[test]
+    fn a_redirect_may_not_leave_https() {
+        let secure: Uri = "https://hub.example/firmware/1".parse().unwrap();
+        let plain: Uri = "http://hub.example/firmware/1".parse().unwrap();
+
+        let to = |location: &str| resolve(&secure, location).unwrap();
+
+        assert!(leaves_tls(&secure, &to("http://elsewhere.example/a.fw")));
+
+        // To another https host, and to a path on the same one.
+        assert!(!leaves_tls(&secure, &to("https://s3.example/a.fw?sig=1")));
+        assert!(!leaves_tls(&secure, &to("/firmware/2")));
+
+        // A development server on plain http may redirect as it likes: there
+        // was no TLS to leave.
+        assert!(!leaves_tls(
+            &plain,
+            &resolve(&plain, "http://elsewhere.example/a.fw").unwrap()
+        ));
+    }
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
