@@ -29,6 +29,9 @@
 //! has its own, shorter, deadline, and kills the whole process group — not just
 //! the child, which would leave anything the script backgrounded still running.
 //!
+//! Output is bounded as well, and bounded while it is read: `max_output_bytes`
+//! of each stream is kept and the rest discarded as it arrives.
+//!
 //! # What this is
 //!
 //! Arbitrary shell, as whatever the agent runs as, chosen by whoever NervesHub
@@ -140,10 +143,6 @@ async fn execute(
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        // Merged into stdout rather than kept apart. A support script's
-        // diagnostics are usually on stderr and its answer on stdout, and an
-        // operator reading the result wants them interleaved in the order they
-        // happened, not concatenated.
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
@@ -156,7 +155,7 @@ async fn execute(
     #[cfg(unix)]
     command.process_group(0);
 
-    let child = match retry_while_busy(|| command.spawn()).await {
+    let mut child = match retry_while_busy(|| command.spawn()).await {
         Ok(child) => child,
         Err(e) => {
             return Outcome::failed(
@@ -166,19 +165,24 @@ async fn execute(
         }
     };
 
+    // Read as it is written, and only as much as will be sent. Collecting
+    // everything first would let `yes` grow the agent until the device ran out
+    // of memory before the timeout fired.
+    let stdout = Captured::read(child.stdout.take(), config.max_output_bytes);
+    let stderr = Captured::read(child.stderr.take(), config.max_output_bytes);
+
     let deadline = std::time::Duration::from_secs(config.timeout_secs);
 
-    let finished = tokio::time::timeout(deadline, child.wait_with_output()).await;
-
-    match finished {
-        Ok(Ok(output)) => {
-            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-            text.push_str(&String::from_utf8_lossy(&output.stderr));
+    match tokio::time::timeout(deadline, child.wait()).await {
+        Ok(Ok(status)) => {
+            // Together, so a process holding both pipes costs one grace
+            // period and not two.
+            let (mut text, errors) = tokio::join!(stdout.settle(), stderr.settle());
+            text.push_str(&errors);
 
             let truncated = truncate(text, config.max_output_bytes);
-            let code = output.status.code();
 
-            match code {
+            match status.code() {
                 Some(0) => Outcome {
                     reference: reference.to_string(),
                     output: truncated,
@@ -204,15 +208,113 @@ async fn execute(
 
         Ok(Err(e)) => Outcome::failed(reference.to_string(), format!("script failed: {e}")),
 
-        // kill_on_drop plus the process group means dropping the child here
-        // takes the whole group with it.
-        Err(_) => Outcome::failed(
-            reference.to_string(),
-            format!(
-                "script did not finish within {}s and was killed",
-                config.timeout_secs
-            ),
-        ),
+        Err(_) => {
+            // The group, not the child. `kill_on_drop` signals one pid, so
+            // anything the script started -- a pipeline, a `sleep`, a job it
+            // put in the background -- would carry on with nothing watching
+            // it. The child has not been waited for, so its pid, which is
+            // also the group's id, cannot have been reused.
+            kill_group(&child);
+            // The child itself, by the means every platform has. On unix the
+            // group signal has already reached it.
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+
+            Outcome::failed(
+                reference.to_string(),
+                format!(
+                    "script did not finish within {}s and was killed",
+                    config.timeout_secs
+                ),
+            )
+        }
+    }
+}
+
+/// Kill everything in the script's process group.
+#[cfg(unix)]
+fn kill_group(child: &tokio::process::Child) {
+    let Some(pid) = child.id() else { return };
+
+    // SAFETY: killpg takes two integers and touches no memory. The group is
+    // the one `process_group(0)` created for this child, which is still
+    // unreaped and so still owns the id.
+    unsafe {
+        libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_group(_child: &tokio::process::Child) {}
+
+/// How long a finished script's output is waited for.
+///
+/// A pipe stays open for as long as anything holds its other end, and a script
+/// that backgrounds a process hands it one. Without a limit the result of a
+/// script that exited at once would wait on a daemon it started.
+const OUTPUT_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// One of a script's output streams, read as it is written and kept only up to
+/// a limit. What is past the limit is read and dropped, so a script that says
+/// more than will be sent is not left blocked on a full pipe.
+struct Captured {
+    kept: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+/// The reader stops when its `Captured` goes, on every path. A dropped
+/// `JoinHandle` detaches its task, and a process that left the script's group
+/// and kept the pipe (`setsid`, a daemon that forked twice) would otherwise
+/// keep a reader alive, reading and discarding, for as long as it ran.
+impl Drop for Captured {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+impl Captured {
+    fn read<R>(stream: Option<R>, limit: usize) -> Self
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    {
+        use tokio::io::AsyncReadExt;
+
+        let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shared = std::sync::Arc::clone(&kept);
+
+        // One byte over, so `truncate` can tell output that was cut from
+        // output that happened to end exactly at the limit.
+        let limit = limit.saturating_add(1);
+
+        let reader = tokio::spawn(async move {
+            let Some(mut stream) = stream else { return };
+            let mut buffer = [0u8; 8192];
+
+            while let Ok(read) = stream.read(&mut buffer).await {
+                if read == 0 {
+                    break;
+                }
+
+                let Ok(mut kept) = shared.lock() else { break };
+                let room = limit.saturating_sub(kept.len()).min(read);
+                kept.extend_from_slice(&buffer[..room]);
+            }
+        });
+
+        Self { kept, reader }
+    }
+
+    /// What was read, once the stream closes or the grace runs out.
+    async fn settle(mut self) -> String {
+        let _ = tokio::time::timeout(OUTPUT_GRACE, &mut self.reader).await;
+
+        let kept = self
+            .kept
+            .lock()
+            .map(|kept| kept.clone())
+            .unwrap_or_default();
+
+        String::from_utf8_lossy(&kept).into_owned()
     }
 }
 
@@ -562,6 +664,97 @@ mod tests {
 
         assert_eq!(outcome.result, "error");
         assert!(outcome.output.contains("did not finish"));
+    }
+
+    /// Killing the shell alone leaves everything it started running, with
+    /// nothing watching it and nothing to stop it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_overrun_takes_what_the_script_started_with_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let pidfile = directory.path().join("pid");
+
+        let mut config = config();
+        config.timeout_secs = 1;
+
+        // The sleep is the shell's child, not the shell.
+        let script = format!("sleep 300 & echo $! > {}; wait", pidfile.display());
+
+        let outcome = run(&config, "r1".into(), &script, &[]).await;
+        assert!(outcome.output.contains("did not finish"), "{outcome:?}");
+
+        let pid = std::fs::read_to_string(&pidfile).unwrap();
+        let proc = std::path::PathBuf::from(format!("/proc/{}", pid.trim()));
+
+        // SIGKILL is delivered at once and reaped a moment later.
+        for _ in 0..50 {
+            let gone = match std::fs::read_to_string(proc.join("stat")) {
+                Err(_) => true,
+                // A zombie is dead; it is waiting for init to notice.
+                Ok(stat) => stat
+                    .rsplit(')')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .starts_with('Z'),
+            };
+
+            if gone {
+                return;
+            }
+
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        panic!("the script's child {} outlived the script", pid.trim());
+    }
+
+    /// Collecting all output before cutting it would let a script grow the
+    /// agent by whatever it could print before the timeout.
+    #[tokio::test]
+    async fn output_past_the_limit_is_dropped_as_it_arrives() {
+        use tokio::io::AsyncReadExt as _;
+
+        let captured = Captured::read(Some(tokio::io::repeat(b'x').take(8 * 1024 * 1024)), 1024);
+
+        let text = captured.settle().await;
+
+        assert_eq!(text.len(), 1025);
+    }
+
+    /// A process that leaves the script's group is out of reach of the
+    /// timeout's signal, and it still holds the script's pipes. The agent must
+    /// stop reading them.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_reader_does_not_outlive_its_script() {
+        let captured = Captured::read(Some(tokio::io::repeat(b'x')), 16);
+        let reader = captured.reader.abort_handle();
+
+        drop(captured);
+
+        for _ in 0..50 {
+            if reader.is_finished() {
+                return;
+            }
+
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        panic!("the reader was still running after its stream was dropped");
+    }
+
+    /// A script that hands its stdout to something long-lived has still
+    /// finished.
+    #[tokio::test]
+    async fn a_backgrounded_process_does_not_hold_the_result() {
+        let started = std::time::Instant::now();
+
+        let outcome = run(&config(), "r1".into(), "sleep 20 & echo done", &[]).await;
+
+        assert_eq!(outcome.result, "ok", "{outcome:?}");
+        assert_eq!(outcome.output.trim(), "done");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
     #[tokio::test]
