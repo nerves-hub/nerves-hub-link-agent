@@ -27,7 +27,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     if world_readable(&path) {
         log::warn!(
-            "{} holds this device's credentials and can be read by every user on it; \
+            "{} holds a NervesHub shared secret and can be read by every user on this device; \
              make it 0640, owned by root with the agent's group",
             path.display()
         );
@@ -113,9 +113,9 @@ fn syslog_priority(level: log::Level) -> u8 {
 
 /// Whether accounts other than the owner and group can read `path`.
 ///
-/// Not fatal. A development config in a checkout is 0644 and should stay
-/// usable, and a device that stopped updating over a file mode would be a
-/// worse outcome than the one being warned about.
+/// False when the metadata cannot be read. Callers warn rather than refuse: a
+/// development config in a checkout is 0644, and a device that stops updating
+/// over a file mode is worse than the exposure.
 fn world_readable(path: &std::path::Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
 

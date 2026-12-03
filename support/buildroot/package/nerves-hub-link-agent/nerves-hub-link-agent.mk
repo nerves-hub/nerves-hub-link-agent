@@ -37,10 +37,10 @@ define NERVES_HUB_LINK_AGENT_INSTALL_CONFIG
 endef
 NERVES_HUB_LINK_AGENT_POST_INSTALL_TARGET_HOOKS += NERVES_HUB_LINK_AGENT_INSTALL_CONFIG
 
-# The config holds the product's shared secret, which is what lets a device
-# register itself with NervesHub. Readable by the agent and by root, and by
-# nothing else on the device: at 0644 every account and every service could
-# read it, including whatever a support script or the application runs as.
+# The config holds the product's shared secret, which lets any identifier
+# register itself as a device of the product. Other accounts on the device,
+# the application's included, cannot read it. Anything running as the agent
+# still can, and that includes support scripts and the remote shell.
 define NERVES_HUB_LINK_AGENT_PERMISSIONS
 	/etc/nerves-hub-link-agent.toml f 0640 root agent - - - - -
 endef
