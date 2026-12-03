@@ -47,6 +47,23 @@ pub enum Command {
 
 type Pending = (Method, oneshot::Sender<Response>);
 
+/// How many applications may be connected at once.
+///
+/// A device has a controller and a handful of observers. Without a limit a
+/// client could open connections until the agent ran out of descriptors,
+/// which it also needs for the websocket, the download and the update tool.
+const MAX_CONNECTIONS: usize = 32;
+
+/// How long a new connection has to say `hello`.
+///
+/// A connection that never does holds one of [`MAX_CONNECTIONS`] and is not
+/// yet anything: it has no role, and nothing has been logged about it.
+const HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The pause after a failed `accept`, so a failure that persists is retried
+/// without spinning.
+const ACCEPT_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
+
 #[derive(Clone)]
 pub struct Ipc {
     shared: Arc<Mutex<Shared>>,
@@ -101,7 +118,16 @@ impl Ipc {
         tokio::spawn(async move {
             log::info!("ipc: listening on {}", socket_path.display());
 
+            let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+
             loop {
+                // Waited for before accepting, so that past the limit a new
+                // connection queues in the kernel's backlog and costs the
+                // agent nothing.
+                let Ok(slot) = Arc::clone(&slots).acquire_owned().await else {
+                    return;
+                };
+
                 match listener.accept().await {
                     Ok((stream, _)) => {
                         let ipc = accepting.clone();
@@ -109,11 +135,16 @@ impl Ipc {
                             if let Err(e) = ipc.serve(stream).await {
                                 log::debug!("ipc: connection ended: {e}");
                             }
+
+                            drop(slot);
                         });
                     }
+                    // Not the end of the socket. Running out of descriptors
+                    // is the usual cause and it passes; giving up here left
+                    // the agent with no IPC until it was restarted.
                     Err(e) => {
                         log::error!("ipc: accept failed: {e}");
-                        return;
+                        tokio::time::sleep(ACCEPT_RETRY).await;
                     }
                 }
             }
@@ -164,9 +195,9 @@ impl Ipc {
 
         // Nothing is accepted before `hello`, so the role is known before the
         // connection can do anything that depends on it.
-        let first = lines
-            .next_line()
-            .await?
+        let first = tokio::time::timeout(HELLO_TIMEOUT, lines.next_line())
+            .await
+            .map_err(|_| Error::Ipc(format!("no hello within {HELLO_TIMEOUT:?}")))??
             .ok_or_else(|| Error::Ipc("connection closed before hello".into()))?;
 
         let (name, role, subscriptions) = match serde_json::from_str::<Frame>(&first) {
@@ -436,4 +467,61 @@ fn set_mode(path: &Path, mode: u32) -> Result<(), Error> {
 
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
         .map_err(|e| Error::Ipc(format!("chmod {}: {e}", path.display())))
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+
+    async fn bound(dir: &Path) -> PathBuf {
+        let path = dir.join("agent.sock");
+        let shared = Arc::new(Mutex::new(Shared::default()));
+
+        let (ipc, commands) = Ipc::bind(&path, 0o600, shared).await.unwrap();
+
+        // Kept for the life of the test: the accept loop owns the listener,
+        // and these own the channels it answers on.
+        std::mem::forget((ipc, commands));
+
+        path
+    }
+
+    async fn hello(path: &Path) -> Option<String> {
+        let stream = UnixStream::connect(path).await.ok()?;
+        let (read, mut write) = stream.into_split();
+
+        write
+            .write_all(b"{\"type\":\"hello\",\"name\":\"t\",\"role\":\"observer\",\"api\":1}\n")
+            .await
+            .ok()?;
+
+        let mut lines = BufReader::new(read).lines();
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), lines.next_line())
+            .await
+            .ok()?
+            .ok()?
+    }
+
+    /// Connections that never say hello must not be able to use up every
+    /// place there is.
+    #[tokio::test]
+    async fn idle_connections_cannot_keep_everyone_else_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = bound(dir.path()).await;
+
+        let mut parked = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            parked.push(UnixStream::connect(&path).await.unwrap());
+        }
+
+        // Full: a real client is not served while they are all held.
+        assert!(hello(&path).await.is_none());
+
+        // And served once one of them goes.
+        parked.pop();
+        assert!(hello(&path)
+            .await
+            .is_some_and(|line| line.contains("welcome")));
+    }
 }
