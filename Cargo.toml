@@ -107,6 +107,8 @@ hyper-rustls = { version = "0.27", default-features = false, features = [
 ] }
 http-body-util = "0.1"
 bytes = "1"
+# killpg, for extension commands.
+libc = "0.2"
 portable-pty = "0.9"
 
 [dev-dependencies]

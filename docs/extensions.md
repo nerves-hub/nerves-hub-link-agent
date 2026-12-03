@@ -99,7 +99,7 @@ source = { whenwhere = {} }
 | --- | --- |
 | `whenwhere` | The Nerves project's GeoIP service, which reads the address the request came from. The same service and the same `source: "geoip"` that `nerves_hub_link` uses, so a mixed fleet lands on one map with one set of caveats. Nothing polls it. |
 | `fixed` | A position someone measured. Wrong the moment the device moves, which for most installed hardware is never — and far more accurate than GeoIP. |
-| `command` | Anything that prints `{"latitude": .., "longitude": ..}`. For devices with a GPS. |
+| `command` | Anything that prints `{"latitude": .., "longitude": ..}`. For devices with a GPS. It has 10 seconds: a command still running then is killed, with everything it started, and the lookup counts as failed. |
 
 ## logging
 
@@ -180,6 +180,11 @@ instance = "wg0"
 Iroh, Tailscale, NetBird and WireGuard. Each entry is either a literal value or
 a command; a command that emits JSON can be pointed at a field with
 `json_pointer`, which saves needing `jq` on the device.
+
+Each command has 10 seconds. One still running then is killed, with everything
+it started, and that identity is left out of the report. The limit is not
+configurable. The commands run at the same time, so a report takes no longer
+than its slowest one.
 
 A source that fails is logged and skipped, so a device running one of these and
 not the others still reports what it has.
