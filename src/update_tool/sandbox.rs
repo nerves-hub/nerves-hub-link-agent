@@ -62,6 +62,32 @@ impl Sandbox {
     }
 }
 
+/// A server-supplied uuid reduced to a single file name component.
+///
+/// Characters outside `[A-Za-z0-9_-]` become `_` and the result is cut to 64
+/// characters, so `Path::join` can neither climb out of the work directory via
+/// `../` nor replace it with an absolute path. A real uuid passes through
+/// unchanged; an empty one becomes `unknown`.
+fn file_stem(uuid: &str) -> String {
+    let stem: String = uuid
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+
+    if stem.is_empty() {
+        "unknown".into()
+    } else {
+        stem
+    }
+}
+
 fn state_path(work_dir: &std::path::Path) -> PathBuf {
     work_dir.join("installed.json")
 }
@@ -157,7 +183,7 @@ impl Sandbox {
         let target = self
             .config
             .work_dir
-            .join(format!("{}.fw", meta.uuid_or_unknown()));
+            .join(format!("{}.fw", file_stem(meta.uuid_or_unknown())));
         let mut file = tokio::fs::File::create(&target).await?;
 
         let mut response = client.get(url).await?;
@@ -239,5 +265,25 @@ impl Sandbox {
             bytes_transferred: written,
             reboot_required: true,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_uuid_cannot_name_a_path() {
+        assert_eq!(
+            file_stem("7f3c8e2a-5b1d-4c6e-9a0f-2d4b6c8e0a1f"),
+            "7f3c8e2a-5b1d-4c6e-9a0f-2d4b6c8e0a1f"
+        );
+
+        for uuid in ["../../etc/cron.d/x", "/etc/passwd", "..", "a/b", "a\\b", ""] {
+            let stem = file_stem(uuid);
+
+            assert!(!stem.is_empty());
+            assert!(!stem.contains(['/', '\\', '.']), "{uuid:?} became {stem:?}");
+        }
     }
 }
