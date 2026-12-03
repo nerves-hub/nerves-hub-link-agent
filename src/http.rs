@@ -288,7 +288,8 @@ impl Response {
     }
 }
 
-/// A URL with its query and fragment removed, for logs and error messages.
+/// A URL with its query and fragment replaced by `?…`, for logs and error
+/// messages.
 ///
 /// A presigned URL carries its signature in the query. Errors are logged, and
 /// a failed install reports its reason to NervesHub and to every IPC
@@ -389,6 +390,11 @@ fn resolve(base: &Uri, location: &str) -> Result<Uri, Error> {
 mod tests {
     use std::time::Instant;
 
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+
     #[test]
     fn a_presigned_url_loses_its_signature_in_messages() {
         assert_eq!(
@@ -397,11 +403,6 @@ mod tests {
         );
         assert_eq!(redact("https://s3.example/a.fw"), "https://s3.example/a.fw");
     }
-
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
-
-    use super::*;
 
     /// Short enough to keep the tests quick, long enough that a loaded machine
     /// does not mistake a slow write for a stall.
