@@ -102,6 +102,45 @@ const VERSION: &str = "0.0.1";
 /// rather than having its batches dropped somewhere it cannot see.
 const LOGGING_VERSION: &str = "0.1.0";
 
+/// How long a configured command gets to answer for an extension.
+///
+/// These run inside the session loop, which owes the server a heartbeat every
+/// thirty seconds and is the only thing listening for an update. A GPS helper
+/// waiting on a fix that is not coming, or a VPN CLI waiting on a daemon that
+/// is not running, must not be able to hold that up.
+pub const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Run a configured shell command, giving up after [`COMMAND_TIMEOUT`].
+///
+/// The child is killed if it overruns, and if the caller goes away first.
+pub(crate) async fn run_command(command: &str) -> Result<std::process::Output, String> {
+    run_command_within(command, COMMAND_TIMEOUT).await
+}
+
+async fn run_command_within(
+    command: &str,
+    limit: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    let child = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("running {command:?}: {e}"))?;
+
+    match tokio::time::timeout(limit, child.wait_with_output()).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(e)) => Err(format!("running {command:?}: {e}")),
+        Err(_) => Err(format!(
+            "{command:?} did not finish within {:?} and was killed",
+            limit
+        )),
+    }
+}
+
 /// Whether to offer `key`, given what the platform advertised.
 ///
 /// Anything that is not a map of key to versions is treated as no
@@ -284,6 +323,22 @@ impl Extensions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_command_that_hangs_is_given_up_on() {
+        let error = run_command_within("sleep 600", std::time::Duration::from_millis(200))
+            .await
+            .expect_err("should time out");
+
+        assert!(error.contains("did not finish"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_command_that_answers_is_returned() {
+        let output = run_command("printf hello").await.unwrap();
+
+        assert_eq!(output.stdout, b"hello");
+    }
     use crate::config::{ExtensionToggle, Extensions as Config};
 
     fn config(health: bool, shell: bool) -> Config {

@@ -110,12 +110,7 @@ async fn resolve(source: &IdentitySource) -> Result<Value, String> {
 }
 
 async fn run(command: &str) -> Result<String, String> {
-    let output = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .output()
-        .await
-        .map_err(|e| format!("running {command:?}: {e}"))?;
+    let output = super::run_command(command).await?;
 
     if !output.status.success() {
         return Err(format!(
