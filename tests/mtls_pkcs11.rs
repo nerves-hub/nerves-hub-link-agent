@@ -1,7 +1,7 @@
 //! The device proves who it is with a key it cannot read: one in an HSM.
 //!
-//! Ignored by default, because it needs a PKCS #11 token to talk to. SoftHSM
-//! is one in software, and is what CI and the QEMU rig use:
+//! Ignored by default, and skipped without `NHLA_PKCS11_MODULE`, because it
+//! needs a PKCS #11 token to talk to. SoftHSM is one in software:
 //!
 //!     apt-get install softhsm2 opensc
 //!     NHLA_PKCS11_MODULE=/usr/lib/softhsm/libsofthsm2.so \
@@ -89,8 +89,13 @@ fn provision(
 #[tokio::test]
 #[ignore = "needs a PKCS #11 module; see the top of the file"]
 async fn a_key_in_a_token_authenticates_the_device() {
-    let module = std::env::var("NHLA_PKCS11_MODULE")
-        .expect("set NHLA_PKCS11_MODULE to a PKCS #11 module, e.g. libsofthsm2.so");
+    // Skipped, not failed, without one. `cargo test -- --ignored` runs every
+    // ignored test there is, and the fwup ones are ignored for wanting a
+    // different thing installed.
+    let Ok(module) = std::env::var("NHLA_PKCS11_MODULE") else {
+        eprintln!("skipped: set NHLA_PKCS11_MODULE to a PKCS #11 module, e.g. libsofthsm2.so");
+        return;
+    };
 
     let work = tempfile::tempdir().unwrap();
     let work = work.path();
