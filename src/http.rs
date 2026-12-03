@@ -52,6 +52,9 @@ use crate::error::Error;
 /// that a loop is an error rather than a hang.
 const MAX_REDIRECTS: usize = 10;
 
+/// The most a JSON response may hold. See [`Response::json`].
+const MAX_JSON_BYTES: usize = 64 * 1024;
+
 type Connector = hyper_rustls::HttpsConnector<HttpConnector>;
 
 /// How long the client waits on a server before giving up. See the module
@@ -280,6 +283,16 @@ impl Response {
         let mut body = Vec::new();
 
         while let Some(chunk) = self.chunk().await? {
+            // The stall timeout stops a server that goes quiet. This stops
+            // one that does not: the body is held in memory, and nothing the
+            // agent asks for as JSON is more than a few hundred bytes.
+            if body.len() + chunk.len() > MAX_JSON_BYTES {
+                return Err(Error::Download(format!(
+                    "{} answered with more than {MAX_JSON_BYTES} bytes of JSON",
+                    self.host
+                )));
+            }
+
             body.extend_from_slice(&chunk);
         }
 
@@ -586,5 +599,36 @@ mod tests {
             resolved.to_string(),
             "http://hub.example/firmware/1?sig=abc"
         );
+    }
+
+    /// The geo lookup goes to a plain-http service by default, so what answers
+    /// is whatever is on the path, and it used to be read until it stopped.
+    #[tokio::test]
+    async fn a_json_body_that_does_not_end_is_given_up_on() {
+        let url = server(|mut socket| async move {
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n")
+                .await;
+
+            let chunk = format!("{:x}\r\n{}\r\n", 4096, " ".repeat(4096));
+
+            // Far more than the limit, and it stops only when the client does.
+            for _ in 0..4096 {
+                if socket.write_all(chunk.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+
+        let error = client()
+            .get(&url)
+            .await
+            .unwrap()
+            .json()
+            .await
+            .expect_err("an endless body is not JSON");
+
+        assert!(error.to_string().contains("more than"), "{error}");
     }
 }
