@@ -3,6 +3,7 @@
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
@@ -10,6 +11,12 @@ use crate::config::{Config, Identity};
 use crate::error::Error;
 use crate::message::{Message, SERIALIZER_VSN};
 use crate::shared_secret::SharedSecret;
+
+/// The largest message accepted from the server.
+const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+
+/// How long opening the socket may take, from name lookup to upgrade.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -71,10 +78,37 @@ impl Transport {
 
         let connector = tls_connector(config)?;
 
-        let (socket, response) =
-            tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
-                .await
-                .map_err(|e| Error::Connection(e.to_string()))?;
+        // Nothing NervesHub sends is large: an update is a URL and some
+        // metadata, a support script is a page of shell. tungstenite's own
+        // limit is 64 MiB a message, which is that much memory a server, or
+        // whatever is standing in for one, can make a small device find.
+        let limits = WebSocketConfig {
+            max_message_size: Some(MAX_MESSAGE_BYTES),
+            max_frame_size: Some(MAX_MESSAGE_BYTES),
+            ..Default::default()
+        };
+
+        // Name lookup, TCP, TLS and the upgrade, under one deadline. None of
+        // them has one of its own, and a server that accepts the connection
+        // and then says nothing would otherwise hold the agent here for good:
+        // connected to nothing, and not retrying either.
+        let (socket, response) = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async_tls_with_config(
+                request,
+                Some(limits),
+                false,
+                connector,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            Error::Connection(format!(
+                "no websocket to {} within {CONNECT_TIMEOUT:?}",
+                config.server.host
+            ))
+        })?
+        .map_err(|e| Error::Connection(e.to_string()))?;
 
         log::debug!("websocket handshake returned {}", response.status());
 
