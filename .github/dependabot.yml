@@ -1,0 +1,34 @@
+# Dependency updates, as pull requests.
+#
+# Weekly rather than daily: this is a device agent with a deliberately small
+# dependency tree, and the point is that an advisory does not sit unnoticed,
+# not that every patch release lands the day it is cut. Security updates are
+# not held for the schedule; GitHub opens those as soon as it knows.
+version: 2
+
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    # One pull request for the routine bumps. A fix for an advisory still
+    # arrives by itself, so it can be merged without the rest.
+    groups:
+      cargo:
+        applies-to: version-updates
+        patterns: ["*"]
+
+  # Bumps the tags the workflows name. Where an action is pinned to a commit
+  # instead, it moves the pin, reading the version from the comment beside it.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+# Not here: the Dockerfile. Its base images use floating tags
+# (`debian:bookworm-slim`), which Dependabot has nothing to bump, and fwup and
+# u-boot are downloaded by version from build arguments, which it cannot see.
+# Those are bumped by hand.
