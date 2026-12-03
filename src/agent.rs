@@ -174,6 +174,9 @@ pub struct Agent {
     ipc: Ipc,
     commands: mpsc::Receiver<Command>,
     http: crate::http::Client,
+    /// The TLS configuration for the device socket, client certificate and
+    /// all. `None` when `server.tls` is off.
+    socket_tls: Option<Arc<rustls::ClientConfig>>,
     health: Health,
     geo: Geo,
     network_identity: NetworkIdentity,
@@ -252,7 +255,23 @@ struct InstallSession {
 }
 
 impl Agent {
+    /// An agent for `config`, loading the client certificate if it names one.
     pub async fn new(config: Config, identifier: String, tool: Tool) -> Result<Self, Error> {
+        let client = crate::client_auth::ClientIdentity::load(&config.identity)?;
+
+        Self::with_client_identity(config, identifier, tool, client).await
+    }
+
+    /// An agent whose client certificate the caller has already loaded.
+    ///
+    /// For `main`, which needs the certificate before it can say what the
+    /// device is called. Loading it twice would mean two logins to an HSM.
+    pub async fn with_client_identity(
+        config: Config,
+        identifier: String,
+        tool: Tool,
+        client: Option<crate::client_auth::ClientIdentity>,
+    ) -> Result<Self, Error> {
         let shared = Arc::new(Mutex::new(Shared {
             identifier: identifier.clone(),
             update_tool: tool.name().to_string(),
@@ -281,6 +300,14 @@ impl Agent {
         // that trusts the server but not its firmware host is not more secure,
         // it just fails somewhere less obvious.
         let http = crate::http::Client::new(&config)?;
+
+        // Once, here, and not per connection: with the key in an HSM this
+        // holds a logged-in session, and a reconnect should not need another.
+        let socket_tls = if config.server.tls {
+            Some(crate::tls::socket_config(&config, client.as_ref())?)
+        } else {
+            None
+        };
 
         // The log tail starts once, not per session. A reconnect should not
         // restart journalctl, and a source that dies is a problem worth seeing
@@ -319,6 +346,7 @@ impl Agent {
             ipc,
             commands,
             http,
+            socket_tls,
             health: Health::new(),
             geo,
             network_identity,
@@ -370,7 +398,8 @@ impl Agent {
     }
 
     async fn session(&mut self) -> Result<(), Error> {
-        let mut transport = Transport::connect(&self.config, &self.identifier).await?;
+        let mut transport =
+            Transport::connect(&self.config, &self.identifier, self.socket_tls.clone()).await?;
         let mut link = Link::new(DEVICE_API_VERSION, self.tool_name, &self.config.extensions);
 
         // Cached rather than asked for, when an install has the tool. What the

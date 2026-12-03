@@ -50,6 +50,7 @@
 
 pub mod agent;
 pub mod awaiting_reboot;
+pub mod client_auth;
 pub mod config;
 pub mod error;
 pub mod extensions;

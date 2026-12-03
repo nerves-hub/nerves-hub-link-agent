@@ -117,6 +117,22 @@ configuration — see [`examples/agent.toml`](../examples/agent.toml).
 which real updater to use should not be able to write to a disk — so
 `--no-default-features` is how you get a device build.
 
+**`pkcs11` is in the default set too**, and `--no-default-features` drops it
+with the rest. It is what lets the device's private key live in a TPM or a
+secure element ([connecting.md](connecting.md#a-key-in-an-hsm)), so a device
+that has one wants it named:
+
+```
+--no-default-features --features fwup,pkcs11
+```
+
+It adds no link-time dependency. The token's PKCS #11 module is a shared
+library loaded at run time, which is also its one constraint: a fully static
+musl binary cannot load shared libraries, so a device that keeps its key in an
+HSM needs a dynamically linked build (glibc, or musl with
+`-C target-feature=-crt-static`). A client certificate with its key in a file
+works in any build, with or without the feature.
+
 ## The systemd unit
 
 This is the rig's unit, which is a working reference rather than an

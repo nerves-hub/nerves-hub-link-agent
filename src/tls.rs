@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use crate::client_auth::ClientIdentity;
 use crate::config::Config;
 use crate::error::Error;
 
@@ -70,21 +71,54 @@ fn base() -> Result<(Verifierless, Arc<rustls::crypto::CryptoProvider>), Error> 
     Ok((builder, provider))
 }
 
-/// Build the client configuration both transports use.
+/// Build the configuration the firmware download and the geo lookup use.
+///
+/// The same trust as the socket, and no client certificate. The socket is the
+/// one connection that has to say which device this is. A firmware URL can
+/// point anywhere NervesHub chooses to keep firmware, and answering a
+/// certificate request from whatever is there would be telling an object store
+/// who the device is for no reason.
 pub fn client_config(config: &Config) -> Result<Arc<rustls::ClientConfig>, Error> {
+    build(config, None)
+}
+
+/// Build the configuration the device socket uses: the same trust, and the
+/// device's certificate when it has one.
+pub fn socket_config(
+    config: &Config,
+    client: Option<&ClientIdentity>,
+) -> Result<Arc<rustls::ClientConfig>, Error> {
+    build(config, client)
+}
+
+fn build(
+    config: &Config,
+    client: Option<&ClientIdentity>,
+) -> Result<Arc<rustls::ClientConfig>, Error> {
     let (builder, provider) = base()?;
+
+    // The last step of either branch below: answer a certificate request with
+    // the device's, or with nothing.
+    let finish =
+        |builder: rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>| {
+            match client {
+                Some(client) => builder.with_client_cert_resolver(client.resolver()),
+                None => builder.with_no_client_auth(),
+            }
+        };
 
     let built = if config.server.danger_accept_invalid_certs {
         log::warn!(
             "TLS certificate verification is OFF. The connection is encrypted against \
              nobody in particular — anything on the path can present its own certificate \
-             and read the shared secret from the handshake."
+             and read what the device sends, its shared-secret signature included."
         );
 
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnything(provider)))
-            .with_no_client_auth()
+        finish(
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnything(provider))),
+        )
     } else {
         let mut roots = rustls::RootCertStore::empty();
 
@@ -112,7 +146,7 @@ pub fn client_config(config: &Config) -> Result<Arc<rustls::ClientConfig>, Error
             ));
         }
 
-        builder.with_root_certificates(roots).with_no_client_auth()
+        finish(builder.with_root_certificates(roots))
     };
 
     Ok(Arc::new(built))

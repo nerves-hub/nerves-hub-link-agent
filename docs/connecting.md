@@ -50,8 +50,8 @@ decides how the device authenticates.
 
 While the credential is an HMAC shared secret, the web endpoint is the simpler
 target: one host and port to get right, and no certificate to work around.
-Client certificates are the reason the device endpoint exists, and the agent
-does not implement them yet.
+Client certificates are the reason the device endpoint exists, and a device
+that has one connects there. See [Client certificates](#client-certificates).
 
 `DeviceSocket` is mounted at `/device-socket` on both. On the web endpoint,
 `/socket` is the **user** socket — pointing a device there gets a WebSocket that
@@ -90,9 +90,90 @@ whole rootfs slot. Read it from the hardware, or keep it on a data partition.
 
 ### Client certificates
 
-Not implemented. The config shape is written down in
-[`examples/agent.toml`](../examples/agent.toml), and the agent refuses a config
-containing it rather than starting and failing at the first connection.
+The other way to say who a device is, and the better one for a device that can
+hold a key of its own. The device presents a certificate in the TLS handshake
+and proves it holds the matching private key; NervesHub accepts it if it can
+trace the certificate to a CA the organization registered, or has been given
+the certificate directly.
+
+```toml
+[identity]
+certificate = "/data/nerves-hub/device-cert.pem"
+private_key = "/data/nerves-hub/device-key.pem"
+```
+
+There is no `identifier`. It is the certificate's common name, which is where
+NervesHub reads it from, so the two cannot disagree. No product key or secret
+is sent either: the certificate is the whole of the authentication.
+
+The certificate file may hold intermediates after the device's own
+certificate, as for any other TLS client. The key file should be `0600`; the
+agent warns if anything but its owner can read it.
+
+What NervesHub needs from the certificates is easy to miss. It finds a device's
+CA by the device certificate's **authority key identifier**, and looks the CA
+up by its **subject key identifier**. A CA certificate without the second, or
+a device certificate without the first, is refused as an unknown CA however
+valid the signature is. `openssl` adds both when asked
+(`subjectKeyIdentifier = hash`, `authorityKeyIdentifier = keyid`);
+[`test/mtls`](../test/mtls) has a working pair.
+
+### A key in an HSM
+
+A key in a file can be copied by anything that reads the file, and a copy is a
+second device with the same name. A key generated inside a TPM or a secure
+element cannot be read out at all. The device can sign with it and nothing
+more, which is all TLS asks.
+
+Either setting can be a [PKCS #11 URI](https://www.rfc-editor.org/rfc/rfc7512)
+in place of a path:
+
+```toml
+[identity]
+certificate = "pkcs11:token=device;object=nerves-hub;type=cert"
+private_key = "pkcs11:token=device;object=nerves-hub;type=private"
+
+[identity.pkcs11]
+module = "/usr/lib/aarch64-linux-gnu/pkcs11/libtpm2_pkcs11.so.1"
+pin_file = "/data/nerves-hub/pin"
+```
+
+PKCS #11 is the interface a TPM, an ATECC or SE050 secure element, a smartcard
+and a network HSM all offer, each through a shared library its vendor ships:
+the *module*. The agent loads the module at run time, so nothing
+vendor-specific is built in, and support for it is in the default build.
+
+| | |
+| --- | --- |
+| `token`, `serial`, `slot-id` | Which token. Left out, there must be only one. |
+| `object`, `id` | Which key or certificate on it: its label, or its id as percent-encoded bytes (`id=%01`). Left out, there must be only one. |
+| `module-path` | The module, in the URI instead of in `[identity.pkcs11]`. |
+| `pin-value`, `pin-source` | The PIN, or a file holding it, in the URI instead of in `[identity.pkcs11]`. |
+
+A URI that `p11tool --list-tokens` or `pkcs11-tool --list-objects` prints can
+be pasted in as it is; the attributes that describe the token's make and model
+are accepted and ignored. Anything in the URI wins over `[identity.pkcs11]`.
+
+With no module named anywhere, the agent loads p11-kit's proxy module if the
+system has it, which reaches every token the system is configured with.
+
+**The two halves are independent.** A certificate is public, so a file for it
+beside a key in the token is as good as any arrangement and usually the
+easiest to provision: generate the key in the token, read out its public half,
+have the CA issue a certificate for it, and write the certificate to a file.
+
+**Keep the PIN off the image.** `pin_file` on a data partition is the one to
+use. `pin` in the config file is the same PIN on every device built from that
+image. A token whose keys need no login, as some secure elements are set up,
+needs neither.
+
+**Supported keys** are RSA, P-256 and P-384. The token is asked for the plain
+`CKM_ECDSA`, `CKM_RSA_PKCS` and `CKM_RSA_PKCS_PSS` mechanisms and the agent
+does the hashing, because every token has those and not every token has the
+combined ones.
+
+If the token is reset or unplugged, the next connection opens a new session and
+logs in again. Nothing has to be restarted.
 
 ## TLS
 
@@ -153,9 +234,10 @@ That logs the URL it dials and every frame in both directions.
 | `401 Unauthorized` | Right path, credential rejected. Check the key and secret — then **check the clock**, which is the same failure and much more common. |
 | `403 Forbidden` | You are on `/socket`. On the web endpoint that is the *user* socket; the device socket is `/device-socket`. |
 | connection refused | Wrong port, or the server is not running. |
-| TLS handshake failure | A certificate the system trust store does not verify. Use `ca_certificate` for an internal CA. |
+| TLS handshake failure | A certificate the system trust store does not verify. Use `ca_certificate` for an internal CA. With a client certificate, also a server that rejected it: NervesHub answers a certificate it cannot place with a handshake alert, not with a 401. Check that the CA is registered and that both certificates carry their key identifiers. |
+| `identity: pkcs11: …` at startup | The agent could not reach the key, and says which step failed: loading the module, finding the token, logging in, or finding the key. A private key is only visible after login, so "no private key matches" with the right label usually means a wrong or missing PIN. |
 | connects, then closes immediately | Usually a proxy that dropped the `Upgrade` header, or a `heartbeat_interval_secs` above the server's socket timeout. |
-| connects, but no device in the UI | It connected under an identifier you did not expect. Check what `identity.identifier` resolved to — the agent logs it at startup. |
+| connects, but no device in the UI | It connected under an identifier you did not expect. Check what `identity.identifier` resolved to. The agent logs it at startup. With a client certificate it is the certificate's common name. |
 
 ## Firmware downloads
 

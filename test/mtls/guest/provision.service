@@ -1,0 +1,17 @@
+[Unit]
+Description=Give this device an identity for NervesHub
+# Once per boot, before the agent, and after the TPM has had a chance to
+# appear. The rig boots a fresh disk each time, so this is also once per disk.
+Before=nerves-hub-link-agent.service
+After=systemd-udev-settle.service local-fs.target
+Wants=systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/nhla-provision
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target
