@@ -54,11 +54,23 @@ type Pending = (Method, oneshot::Sender<Response>);
 /// which it also needs for the websocket, the download and the update tool.
 const MAX_CONNECTIONS: usize = 32;
 
+/// How many of those may be observers.
+///
+/// Fewer than [`MAX_CONNECTIONS`], so that observers cannot between them hold
+/// every connection there is. The difference is kept for the controller and
+/// for a one-off `agent-ctl`, which is how a boot gets marked valid.
+const MAX_OBSERVERS: usize = MAX_CONNECTIONS - 4;
+
 /// How long a new connection has to say `hello`.
 ///
-/// A connection that never does holds one of [`MAX_CONNECTIONS`] and is not
-/// yet anything: it has no role, and nothing has been logged about it.
+/// Until it does, it holds one of the [`MAX_CONNECTIONS`] places while having
+/// no role, and nothing has been logged about it.
+#[cfg(not(test))]
 const HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Short under test, so that the deadline can be waited out.
+#[cfg(test)]
+const HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// The pause after a failed `accept`, so a failure that persists is retried
 /// without spinning.
@@ -74,6 +86,8 @@ pub struct Ipc {
     controller: Arc<Mutex<Option<mpsc::Sender<Pending>>>>,
     events: tokio::sync::broadcast::Sender<Event>,
     commands: mpsc::Sender<Command>,
+    /// Places for observers. See [`MAX_OBSERVERS`].
+    observers: Arc<tokio::sync::Semaphore>,
 }
 
 impl Ipc {
@@ -110,6 +124,7 @@ impl Ipc {
             controller: Arc::new(Mutex::new(None)),
             events,
             commands,
+            observers: Arc::new(tokio::sync::Semaphore::new(MAX_OBSERVERS)),
         };
 
         let accepting = ipc.clone();
@@ -139,9 +154,9 @@ impl Ipc {
                             drop(slot);
                         });
                     }
-                    // Not the end of the socket. Running out of descriptors
-                    // is the usual cause and it passes; giving up here left
-                    // the agent with no IPC until it was restarted.
+                    // Retried, because the usual cause is running out of
+                    // descriptors and that passes. The socket is the only way
+                    // an application reaches the agent.
                     Err(e) => {
                         log::error!("ipc: accept failed: {e}");
                         tokio::time::sleep(ACCEPT_RETRY).await;
@@ -257,6 +272,32 @@ impl Ipc {
             *slot = Some(tx);
             controller_rx = Some(rx);
         }
+
+        // An observer may stay for as long as it likes, so observers have
+        // their own limit, below the limit on connections. What is left over
+        // is always there for a controller, or for `agent-ctl mark-valid`,
+        // however many observers are watching.
+        let _place = if role == Role::Observer {
+            match Arc::clone(&self.observers).try_acquire_owned() {
+                Ok(place) => Some(place),
+                Err(_) => {
+                    let refusal = Frame::Response {
+                        id: "hello".into(),
+                        result: Response::Err {
+                            error: ErrorBody {
+                                code: "too_many_observers".into(),
+                                message: format!("{MAX_OBSERVERS} observers are already connected"),
+                            },
+                        },
+                    };
+
+                    write_line(&mut write_half, &refusal).await?;
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
 
         let update_tool = self.shared.lock().await.update_tool.clone();
 
@@ -486,42 +527,97 @@ mod connection_tests {
         path
     }
 
-    async fn hello(path: &Path) -> Option<String> {
-        let stream = UnixStream::connect(path).await.ok()?;
-        let (read, mut write) = stream.into_split();
+    /// Say hello as `role` and return the agent's answer.
+    async fn hello(path: &Path, role: &str) -> Option<String> {
+        connected(path, role).await.map(|(_, answer)| answer)
+    }
 
-        write
-            .write_all(b"{\"type\":\"hello\",\"name\":\"t\",\"role\":\"observer\",\"api\":1}\n")
+    /// The same, keeping the connection, which holds its place while it lives.
+    async fn connected(path: &Path, role: &str) -> Option<(UnixStream, String)> {
+        let mut stream = UnixStream::connect(path).await.ok()?;
+
+        let greeting =
+            format!("{{\"type\":\"hello\",\"name\":\"t\",\"role\":\"{role}\",\"api\":1}}\n");
+        stream.write_all(greeting.as_bytes()).await.ok()?;
+
+        // A byte at a time, so that nothing past the newline is taken from
+        // the stream that is handed back.
+        let mut answer = Vec::new();
+        let mut byte = [0u8; 1];
+
+        let read = async {
+            use tokio::io::AsyncReadExt;
+
+            while stream.read_exact(&mut byte).await.is_ok() {
+                if byte[0] == b'\n' {
+                    break;
+                }
+
+                answer.push(byte[0]);
+            }
+        };
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), read)
             .await
             .ok()?;
 
-        let mut lines = BufReader::new(read).lines();
+        let answer = String::from_utf8(answer).ok()?;
 
-        tokio::time::timeout(std::time::Duration::from_secs(2), lines.next_line())
-            .await
-            .ok()?
-            .ok()?
+        (!answer.is_empty()).then_some((stream, answer))
     }
 
-    /// Connections that never say hello must not be able to use up every
-    /// place there is.
+    /// Observers can stay connected indefinitely, so they are not allowed to
+    /// hold every connection between them.
     #[tokio::test]
-    async fn idle_connections_cannot_keep_everyone_else_out() {
+    async fn observers_cannot_keep_the_controller_out() {
         let dir = tempfile::tempdir().unwrap();
         let path = bound(dir.path()).await;
 
-        let mut parked = Vec::new();
-        for _ in 0..MAX_CONNECTIONS {
-            parked.push(UnixStream::connect(&path).await.unwrap());
+        // Each has said hello, or the deadline for it would free the place.
+        let mut held = Vec::new();
+        for _ in 0..MAX_OBSERVERS {
+            held.push(
+                connected(&path, "observer")
+                    .await
+                    .expect("an observer's place"),
+            );
         }
 
-        // Full: a real client is not served while they are all held.
-        assert!(hello(&path).await.is_none());
+        // Observers have no more places, and are told so.
+        let refused = hello(&path, "observer").await.unwrap();
+        assert!(refused.contains("too_many_observers"), "{refused}");
 
-        // And served once one of them goes.
-        parked.pop();
-        assert!(hello(&path)
-            .await
-            .is_some_and(|line| line.contains("welcome")));
+        // The controller still gets in, which is what the difference between
+        // the two limits is for.
+        let controller = connected(&path, "controller").await;
+        assert!(controller.is_some(), "observers kept the controller out");
+
+        // And an observer does once one of the others has gone.
+        held.pop();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let welcomed = hello(&path, "observer").await.unwrap();
+        assert!(welcomed.contains("welcome"), "{welcomed}");
+    }
+
+    /// A connection that never says hello gives its place up.
+    #[tokio::test]
+    async fn a_connection_that_never_says_hello_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = bound(dir.path()).await;
+
+        let mut silent = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            silent.push(UnixStream::connect(&path).await.unwrap());
+        }
+
+        // Every place is taken by something that has said nothing. They are
+        // still open on this side; it is the agent that lets go of them.
+        tokio::time::sleep(HELLO_TIMEOUT * 2).await;
+
+        let welcomed = hello(&path, "observer").await.unwrap();
+        assert!(welcomed.contains("welcome"), "{welcomed}");
+
+        drop(silent);
     }
 }
