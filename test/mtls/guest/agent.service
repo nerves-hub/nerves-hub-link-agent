@@ -1,0 +1,27 @@
+[Unit]
+Description=NervesHub device agent
+After=network-online.target nhla-provision.service
+Wants=network-online.target
+Requires=nhla-provision.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/nerves-hub-link-agent --config /etc/nerves-hub-link-agent.toml
+Restart=always
+RestartSec=3
+Environment=RUST_LOG=nerves_hub_link_agent=debug,info
+# Where the provisioning step left each kind of token. Set for all three modes;
+# a module only reads its own.
+Environment=SOFTHSM2_CONF=/data/softhsm2.conf
+Environment=TPM2_PKCS11_STORE=/data/tpm2_pkcs11
+Environment=TPM2_PKCS11_TCTI=device:/dev/tpmrm0
+# The console is what the rig reads.
+StandardOutput=journal+console
+StandardError=journal+console
+User=agent
+Group=agent
+RuntimeDirectory=nerves-hub-link-agent
+StateDirectory=nerves-hub-link-agent
+
+[Install]
+WantedBy=multi-user.target

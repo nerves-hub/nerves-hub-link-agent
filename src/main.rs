@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use nerves_hub_link_agent::agent::{Agent, Tool};
+use nerves_hub_link_agent::client_auth::ClientIdentity;
 use nerves_hub_link_agent::{config::Config, identity};
 
 #[tokio::main]
@@ -29,7 +30,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // connection exists: a bad identifier, a missing fwup, a device path that
     // is not what it should be. A device that gets as far as joining should be
     // one that can actually take an update.
-    let identifier = identity::resolve(config.identity.identifier())?;
+    //
+    // A certificate is loaded here for the same reason, and because it is
+    // what names the device: the identifier is its common name, which is the
+    // one NervesHub will use whatever this end thinks.
+    let client = ClientIdentity::load(&config.identity)?;
+
+    let identifier = match &client {
+        Some(client) => client.common_name().to_string(),
+        None => identity::resolve(config.identity.identifier())?,
+    };
+
     let tool = Tool::build(&config.update_tool)?;
 
     log::info!(
@@ -42,7 +53,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     );
 
-    let mut agent = Agent::new(config, identifier, tool).await?;
+    if client.is_some() {
+        log::info!("authenticating with a client certificate");
+    }
+
+    let mut agent = Agent::with_client_identity(config, identifier, tool, client).await?;
 
     tokio::select! {
         result = agent.run() => result?,

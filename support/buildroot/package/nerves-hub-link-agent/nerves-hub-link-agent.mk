@@ -22,7 +22,13 @@ NERVES_HUB_LINK_AGENT_LICENSE_FILES = LICENSE
 # the crate's default feature set on purpose -- a build that has not been told
 # which real updater to use should not be able to write to a disk -- so a device
 # build has to opt out of the defaults.
-NERVES_HUB_LINK_AGENT_CARGO_BUILD_OPTS = --no-default-features --features fwup
+#
+# `pkcs11` comes back in beside it. It is in the default set so that a device
+# with a TPM or a secure element can keep its key there without a custom
+# build, and opting out of the defaults should not quietly take that away. It
+# links nothing: the token's module is loaded at run time, if one is
+# configured.
+NERVES_HUB_LINK_AGENT_CARGO_BUILD_OPTS = --no-default-features --features fwup,pkcs11
 
 # The agent downloads from the network and runs support scripts, so it does not
 # run as root. It still needs to write the update slot and the bootloader

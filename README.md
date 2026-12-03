@@ -23,9 +23,12 @@ Exercised end to end against a real NervesHub. Both update tools install, roll
 back and validate on a QEMU rig with a real bootloader. It has not yet run on
 production hardware.
 
-Two things are not implemented. Client-certificate identity — the agent
-*refuses* a config containing it rather than starting and failing later — and
-resumable downloads.
+A device authenticates with a shared secret or with a client certificate, and
+the certificate's private key can stay in an HSM: a TPM, a secure element, or
+anything else with a PKCS #11 module. That has been run under QEMU against a
+real NervesHub with the key in a file, in SoftHSM and in a TPM.
+
+Resumable downloads are not implemented.
 
 ## Requirements
 
@@ -278,7 +281,7 @@ nowhere.
 
 | | |
 | --- | --- |
-| [connecting.md](docs/connecting.md) | Endpoints, shared secrets, TLS, what each connection failure means, and reconnecting mid-update |
+| [connecting.md](docs/connecting.md) | Endpoints, shared secrets, client certificates and HSMs, TLS, what each connection failure means, and reconnecting mid-update |
 | [fwup.md](docs/fwup.md) | The fwup update tool, what the image must provide, and a QEMU rig |
 | [rauc.md](docs/rauc.md) | The RAUC update tool, what the image must provide, and a QEMU rig |
 | [deploying.md](docs/deploying.md) | Onto real hardware: cross-compiling, systemd, Buildroot, Yocto |
@@ -329,12 +332,6 @@ test/
 **Resumable downloads.** A download interrupted at 90% over a metered link
 starts again. `fwup` cannot resume, so it would have to be the agent's HTTP
 client; `rauc` streaming can, and would do it itself.
-
-**Client certificates.** NervesHub supports them, and they are the better answer
-for a device that can hold a per-device key, since the identifier comes from the
-certificate's CN and cannot drift from what the server sees. The config shape is
-written down in `examples/agent.toml`; nothing behind it is implemented, and the
-agent refuses such a config rather than starting and failing later.
 
 **A D-Bus interface.** The idiomatic answer on Yocto, and RAUC is D-Bus-native.
 Not the primary interface, because it needs a bus daemon that a minimal

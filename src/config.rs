@@ -343,14 +343,22 @@ pub struct Server {
 /// Untagged so the file reads as `certificate = ...` or `product_key = ...`
 /// rather than making an operator write a discriminator that the presence of
 /// the fields already implies.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Identity {
     /// mTLS. The device identifier comes from the certificate's CN, so it is
     /// not configured separately and cannot drift from what the server sees.
+    ///
+    /// Each of the two is a path to a PEM file or a `pkcs11:` URI (RFC 7512)
+    /// naming an object in an HSM. See [`crate::client_auth`].
     Certificate {
-        certificate: PathBuf,
-        private_key: PathBuf,
+        /// The certificate, and any intermediates after it when it is a file.
+        certificate: String,
+        /// The private key. As a `pkcs11:` URI it never leaves the token.
+        private_key: String,
+        /// How to reach the HSM, for whichever of the two is a `pkcs11:` URI.
+        #[serde(default)]
+        pkcs11: Pkcs11Config,
     },
     /// An HMAC shared secret, issued per product or per device.
     ///
@@ -362,6 +370,85 @@ pub enum Identity {
         product_secret: String,
         identifier: Identifier,
     },
+}
+
+/// Written out so that what is secret is not. `Config` is `Debug`, and one
+/// `{:?}` in a log line would otherwise print the shared secret, or a PIN
+/// carried in a `pkcs11:` URI.
+impl std::fmt::Debug for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Identity::Certificate {
+                certificate,
+                private_key,
+                pkcs11,
+            } => f
+                .debug_struct("Certificate")
+                .field("certificate", &without_pin(certificate))
+                .field("private_key", &without_pin(private_key))
+                .field("pkcs11", pkcs11)
+                .finish(),
+            Identity::SharedSecret {
+                product_key,
+                identifier,
+                ..
+            } => f
+                .debug_struct("SharedSecret")
+                .field("product_key", product_key)
+                .field("product_secret", &"[redacted]")
+                .field("identifier", identifier)
+                .finish(),
+        }
+    }
+}
+
+/// A `pkcs11:` URI with any `pin-value` blanked.
+fn without_pin(value: &str) -> String {
+    const PIN: &str = "pin-value=";
+
+    let Some(start) = value.find(PIN) else {
+        return value.to_string();
+    };
+
+    let after = start + PIN.len();
+    let end = value[after..]
+        .find('&')
+        .map_or(value.len(), |end| after + end);
+
+    format!("{}[redacted]{}", &value[..after], &value[end..])
+}
+
+/// How to reach a PKCS #11 token: `[identity.pkcs11]`.
+///
+/// All optional. A URI can carry the same things (`module-path`, `pin-value`,
+/// `pin-source`) and wins where it does, so that a URI copied from another
+/// tool works unchanged. These are for saying it once when both the
+/// certificate and the key are on the token.
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub struct Pkcs11Config {
+    /// The PKCS #11 module: the shared library the token's vendor ships, such
+    /// as `libtpm2_pkcs11.so` for a TPM. With none given anywhere, p11-kit's
+    /// proxy module is used if the system has one, which reaches every token
+    /// the system is configured with.
+    #[serde(default)]
+    pub module: Option<PathBuf>,
+    /// The user PIN. Prefer `pin_file`: this file is firmware, and a PIN in
+    /// it is the same PIN on every device built from the image.
+    #[serde(default)]
+    pub pin: Option<String>,
+    /// A file holding the user PIN, on storage an update does not replace.
+    #[serde(default)]
+    pub pin_file: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for Pkcs11Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pkcs11Config")
+            .field("module", &self.module)
+            .field("pin", &self.pin.as_ref().map(|_| "[redacted]"))
+            .field("pin_file", &self.pin_file)
+            .finish()
+    }
 }
 
 /// Where the device identifier comes from.
@@ -788,15 +875,15 @@ impl Identity {
     /// Where this identity's device identifier comes from.
     ///
     /// A certificate carries it in its CN, so there is nothing to configure and
-    /// nothing that can disagree with what the server sees. Until the
-    /// certificate path is implemented, that case has no answer and says so.
+    /// nothing that can disagree with what the server sees. That case is
+    /// answered by [`crate::client_auth::ClientIdentity::common_name`], not
+    /// from here.
     pub fn identifier(&self) -> &Identifier {
         match self {
             Identity::SharedSecret { identifier, .. } => identifier,
-            // Refused by `Config::validate`, so no configuration the agent
-            // will actually run reaches this. It resolves to nothing rather
-            // than panicking, and `identity::resolve` rejects an empty
-            // identifier -- two ways to fail safely instead of a backtrace.
+            // The caller is expected to have asked the certificate. This
+            // resolves to nothing rather than panicking, and
+            // `identity::resolve` rejects an empty identifier.
             Identity::Certificate { .. } => {
                 static UNCONFIGURED: Identifier = Identifier::Literal(String::new());
                 &UNCONFIGURED
@@ -826,16 +913,38 @@ impl Config {
     /// then told the update is good while the bootloader counts down to
     /// reverting it, and the two only disagree out loud after the reboot.
     fn validate(&self) -> Result<(), crate::Error> {
-        // Parseable but not implemented. Without this the file loads, the agent
-        // starts, and `Identity::identifier` panics the first time anything
-        // asks -- which on this path is immediately, at startup, with a
-        // backtrace instead of a sentence.
-        if matches!(self.identity, Identity::Certificate { .. }) {
-            return Err(crate::Error::Config(
-                "certificate identities are not implemented yet; use a shared secret \
-                 (product_key / product_secret / identifier)"
-                    .into(),
-            ));
+        if let Identity::Certificate {
+            certificate,
+            private_key,
+            ..
+        } = &self.identity
+        {
+            // The certificate is how the device is known, and it is presented
+            // in the TLS handshake. Without TLS there is no handshake, and the
+            // agent would connect as nobody and be refused with a 401 that
+            // reads like a bad certificate.
+            if !self.server.tls {
+                return Err(crate::Error::Config(
+                    "a certificate identity needs server.tls = true: the certificate is \
+                     presented in the TLS handshake"
+                        .into(),
+                ));
+            }
+
+            for (name, value) in [("certificate", certificate), ("private_key", private_key)] {
+                if value.trim().is_empty() {
+                    return Err(crate::Error::Config(format!(
+                        "identity.{name} is empty; give a PEM file or a pkcs11: uri"
+                    )));
+                }
+
+                // Parsed here so that a mistyped URI is reported when the
+                // file is read, with or without a token to try it against.
+                if crate::client_auth::uri::is_uri(value) {
+                    crate::client_auth::uri::Uri::parse(value)
+                        .map_err(|e| crate::Error::Config(format!("identity.{name}: {e}")))?;
+                }
+            }
         }
 
         if let UpdateToolConfig::Fwup(fwup) = &self.update_tool {
@@ -890,28 +999,127 @@ mod tests {
         assert_eq!(rauc.update_tool.tool_name(), "rauc");
     }
 
-    /// The certificate block parses, so without an explicit refusal the agent
-    /// starts and then cannot answer the first question asked of it.
-    #[test]
-    fn a_certificate_identity_is_refused_with_a_reason() {
-        let source = r#"
+    fn with_identity(identity: &str) -> String {
+        format!(
+            r#"
             [server]
             host = "example.test"
 
             [identity]
-            certificate = "/tmp/cert.pem"
-            private_key = "/tmp/key.pem"
+            {identity}
 
             [update_tool]
             name = "sandbox"
-        "#;
+        "#
+        )
+    }
 
-        let error = Config::from_toml(source).expect_err("should be refused");
+    #[test]
+    fn a_certificate_identity_is_two_files() {
+        let config = Config::from_toml(&with_identity(
+            r#"certificate = "/data/cert.pem"
+               private_key = "/data/key.pem""#,
+        ))
+        .expect("should parse");
+
+        match config.identity {
+            Identity::Certificate {
+                certificate,
+                private_key,
+                pkcs11,
+            } => {
+                assert_eq!(certificate, "/data/cert.pem");
+                assert_eq!(private_key, "/data/key.pem");
+                assert!(pkcs11.module.is_none());
+            }
+            other => panic!("expected a certificate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_certificate_identity_can_live_in_an_hsm() {
+        let config = Config::from_toml(&with_identity(
+            r#"certificate = "/data/cert.pem"
+               private_key = "pkcs11:token=device;object=nerves-hub;type=private"
+
+               [identity.pkcs11]
+               module = "/usr/lib/softhsm/libsofthsm2.so"
+               pin_file = "/data/pin""#,
+        ))
+        .expect("should parse");
+
+        let Identity::Certificate { pkcs11, .. } = &config.identity else {
+            panic!("expected a certificate, got {:?}", config.identity);
+        };
+
+        assert_eq!(
+            pkcs11.module.as_deref(),
+            Some(std::path::Path::new("/usr/lib/softhsm/libsofthsm2.so"))
+        );
+        assert_eq!(
+            pkcs11.pin_file.as_deref(),
+            Some(std::path::Path::new("/data/pin"))
+        );
+    }
+
+    #[test]
+    fn a_mistyped_pkcs11_uri_is_refused_at_load() {
+        let error = Config::from_toml(&with_identity(
+            r#"certificate = "/data/cert.pem"
+               private_key = "pkcs11:colour=blue""#,
+        ))
+        .expect_err("should be refused");
 
         assert!(
-            error.to_string().contains("not implemented"),
-            "got: {error}"
+            error.to_string().contains("identity.private_key"),
+            "{error}"
         );
+    }
+
+    /// The certificate is presented in the TLS handshake. With TLS off the
+    /// agent would connect as nobody.
+    #[test]
+    fn a_certificate_identity_needs_tls() {
+        let source = with_identity(
+            r#"certificate = "/data/cert.pem"
+               private_key = "/data/key.pem""#,
+        )
+        .replace(
+            "host = \"example.test\"",
+            "host = \"example.test\"\n tls = false",
+        );
+
+        let error = Config::from_toml(&source).expect_err("should be refused");
+
+        assert!(error.to_string().contains("server.tls"), "{error}");
+    }
+
+    #[test]
+    fn the_hsm_pin_is_not_in_debug_output() {
+        let config = Config::from_toml(&with_identity(
+            r#"certificate = "/data/cert.pem"
+               private_key = "pkcs11:object=k"
+
+               [identity.pkcs11]
+               pin = "hunter2""#,
+        ))
+        .expect("should parse");
+
+        let printed = format!("{config:?}");
+
+        assert!(!printed.contains("hunter2"), "{printed}");
+
+        // Nor one carried in the URI.
+        let config = Config::from_toml(&with_identity(
+            r#"certificate = "/data/cert.pem"
+               private_key = "pkcs11:object=k?pin-value=hunter2&module-path=/m.so""#,
+        ))
+        .expect("should parse");
+
+        let printed = format!("{config:?}");
+
+        assert!(!printed.contains("hunter2"), "{printed}");
+        assert!(printed.contains("module-path=/m.so"), "{printed}");
     }
 
     /// The config the Buildroot package installs at /etc. It ships to devices,

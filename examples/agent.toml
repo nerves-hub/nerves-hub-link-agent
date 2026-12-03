@@ -28,17 +28,29 @@ identifier = { file = "/sys/firmware/devicetree/base/serial-number" }
 # identifier = { command = "/usr/bin/read-serial" }
 # identifier = { literal = "bench-01" }        # never in a shipped image
 
-# mTLS, where the identifier comes from the certificate's CN and so cannot
-# drift from what the server sees.
-#
-# Not implemented — the agent refuses a config with this block rather than
-# starting and failing later. NervesHub supports it and this is the better
-# answer for a device that can hold a per-device key, so the shape is written
-# down here rather than left to be invented.
+# A client certificate (mutual TLS). The identifier is the certificate's
+# common name, so it is not configured and cannot drift from what the server
+# sees. Connect to NervesHub's device endpoint, which is the one that asks for
+# a certificate. See docs/connecting.md.
 #
 # [identity]
-# certificate = "/var/lib/nerves-hub/cert.pem"
-# private_key = "/var/lib/nerves-hub/key.pem"
+# certificate = "/data/nerves-hub/device-cert.pem"   # may hold a chain
+# private_key = "/data/nerves-hub/device-key.pem"    # 0600
+#
+# With the key in an HSM, either is a PKCS #11 URI (RFC 7512) instead of a
+# path. The private key then never leaves the token.
+#
+# [identity]
+# certificate = "pkcs11:token=device;object=nerves-hub;type=cert"
+# private_key = "pkcs11:token=device;object=nerves-hub;type=private"
+#
+# [identity.pkcs11]
+# # The token vendor's PKCS #11 library. For a TPM, tpm2-pkcs11's. Left out,
+# # p11-kit's proxy module is used when the system has one.
+# module = "/usr/lib/aarch64-linux-gnu/pkcs11/libtpm2_pkcs11.so.1"
+# # On storage an update does not replace. `pin = "..."` also works, and is
+# # the same PIN on every device built from the image.
+# pin_file = "/data/nerves-hub/pin"
 
 
 # ---------------------------------------------------------------------------

@@ -23,7 +23,15 @@ impl Transport {
     /// Authentication happens here and only here: NervesHub decides who a
     /// device is from the TLS client certificate or the `x-nh-*` headers on
     /// this handshake, so a socket that opens at all is one that authenticated.
-    pub async fn connect(config: &Config, identifier: &str) -> Result<Self, Error> {
+    ///
+    /// `tls` is [`crate::tls::socket_config`]'s, built once by the caller and
+    /// reused for every connection. It carries the client certificate, and
+    /// with the key in an HSM building it means a login to the token.
+    pub async fn connect(
+        config: &Config,
+        identifier: &str,
+        tls: Option<std::sync::Arc<rustls::ClientConfig>>,
+    ) -> Result<Self, Error> {
         let scheme = if config.server.tls { "wss" } else { "ws" };
 
         let path = config.server.path.trim_end_matches('/');
@@ -69,7 +77,9 @@ impl Transport {
             }
         }
 
-        let connector = tls_connector(config)?;
+        // `None` leaves tungstenite to connect in the clear, which is what
+        // `tls = false` asks for and what it does for a `ws://` URL anyway.
+        let connector = tls.map(Connector::Rustls);
 
         let (socket, response) =
             tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
@@ -142,13 +152,4 @@ pub fn extra_root_certificates(config: &Config) -> Result<Vec<Vec<u8>>, Error> {
     }
 
     Ok(certificates.into_iter().map(|c| c.to_vec()).collect())
-}
-
-fn tls_connector(config: &Config) -> Result<Option<Connector>, Error> {
-    if !config.server.tls {
-        return Ok(None);
-    }
-
-    // The same configuration the HTTP client uses. See `crate::tls`.
-    Ok(Some(Connector::Rustls(crate::tls::client_config(config)?)))
 }
