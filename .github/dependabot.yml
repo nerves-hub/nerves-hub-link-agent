@@ -18,8 +18,8 @@ updates:
         applies-to: version-updates
         patterns: ["*"]
 
-  # The workflows pin each action to a commit. This is what moves the pins:
-  # it reads the version in the comment beside each one.
+  # Bumps the tags the workflows name. Where an action is pinned to a commit
+  # instead, it moves the pin, reading the version from the comment beside it.
   - package-ecosystem: github-actions
     directory: /
     schedule:
@@ -28,9 +28,7 @@ updates:
       actions:
         patterns: ["*"]
 
-  # The base images, and nothing else in the Dockerfile. fwup and u-boot are
-  # downloaded by version with a checksum, which Dependabot cannot see.
-  - package-ecosystem: docker
-    directory: /
-    schedule:
-      interval: monthly
+# Not here: the Dockerfile. Its base images use floating tags
+# (`debian:bookworm-slim`), which Dependabot has nothing to bump, and fwup and
+# u-boot are downloaded by version from build arguments, which it cannot see.
+# Those are bumped by hand.
