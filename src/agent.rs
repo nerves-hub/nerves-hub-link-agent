@@ -353,6 +353,14 @@ impl Agent {
                 }
             }
 
+            // The shell belonged to that session. Whoever was typing into it
+            // is gone, and the next session may not attach the extension at
+            // all -- an operator may have just switched it off, which is as
+            // likely a reason for the reconnect as any. Dropping it kills it.
+            if self.shell.take().is_some() {
+                log::warn!("local_shell: the session ended; closing its shell");
+            }
+
             self.set_connection(ConnectionState::Disconnected).await;
 
             let backoff = self
