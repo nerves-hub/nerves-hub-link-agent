@@ -287,12 +287,13 @@ impl Response {
     }
 }
 
-/// Refuse a firmware URL that is not plainly a web address.
+/// Check that a firmware URL from the server is an http or https URL.
 ///
-/// The URL comes from the server, and for RAUC it becomes an argument to a
-/// program: one starting with `-` would be read as an option, and a bare path
-/// would install a file already on the device. `http` is allowed because a
-/// NervesHub in development serves firmware that way.
+/// Returns `url` unchanged, or `Error::Download` if the scheme is anything else
+/// or the URL contains whitespace or control characters. For RAUC the URL
+/// becomes a program argument, where a leading `-` would be read as an option
+/// and a bare path would install a file already on the device. `http` is
+/// allowed because a NervesHub in development serves firmware that way.
 pub fn firmware_url(url: &str) -> Result<&str, Error> {
     let lowered = url.get(..8).unwrap_or(url).to_ascii_lowercase();
 
@@ -300,7 +301,9 @@ pub fn firmware_url(url: &str) -> Result<&str, Error> {
 
     if !web || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(Error::Download(
-            "refusing the firmware url: not an http or https url".into(),
+            "refusing the firmware url: it must be http or https, with no whitespace or \
+             control characters"
+                .into(),
         ));
     }
 
@@ -396,6 +399,11 @@ fn resolve(base: &Uri, location: &str) -> Result<Uri, Error> {
 mod tests {
     use std::time::Instant;
 
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+
     #[test]
     fn only_web_addresses_are_firmware_urls() {
         assert!(firmware_url("https://example.test/a.fw?sig=1").is_ok());
@@ -415,11 +423,6 @@ mod tests {
             assert!(firmware_url(url).is_err(), "{url:?} was accepted");
         }
     }
-
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
-
-    use super::*;
 
     /// Short enough to keep the tests quick, long enough that a loaded machine
     /// does not mistake a slow write for a stall.
