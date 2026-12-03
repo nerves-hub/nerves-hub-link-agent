@@ -274,7 +274,13 @@ impl Agent {
             ..Default::default()
         }));
 
-        let (ipc, commands) = Ipc::bind(&config.ipc.socket, config.ipc.mode, shared).await?;
+        let (ipc, commands) = Ipc::bind(
+            &config.ipc.socket,
+            config.ipc.mode,
+            config.ipc.group.as_deref(),
+            shared,
+        )
+        .await?;
 
         // The firmware download follows whatever TLS decision the socket made.
         // Two different answers would be worse than one wrong one: a device

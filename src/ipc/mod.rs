@@ -65,25 +65,57 @@ impl Ipc {
     /// A stale socket file from a killed agent is removed first: refusing to
     /// start until someone deletes a file is a bad trade for a device in the
     /// field, and the socket is not a lock.
+    ///
+    /// The socket is bound under a temporary name, given its mode and group
+    /// there, and only then renamed into place. Its permissions are the whole
+    /// of its access control, and binding straight to `path` left it open to
+    /// whatever the umask allowed until the `chmod` that followed -- and to
+    /// the wrong group for good, since `group` was read from the config and
+    /// never applied.
     pub async fn bind(
         path: &Path,
         mode: u32,
+        group: Option<&str>,
         shared: Arc<Mutex<Shared>>,
     ) -> Result<(Self, mpsc::Receiver<Command>), Error> {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await.ok();
         }
 
-        if path.exists() {
-            tokio::fs::remove_file(path).await.map_err(|e| {
-                Error::Ipc(format!("removing stale socket {}: {e}", path.display()))
-            })?;
-        }
+        // Looked up before anything is created, so a group that does not
+        // exist stops the agent with nothing left behind.
+        let gid = group.map(gid_of).transpose()?;
 
-        let listener = UnixListener::bind(path)
+        let staging = staging_path(path);
+
+        // Left by an agent killed between the bind and the rename.
+        let _ = std::fs::remove_file(&staging);
+
+        let listener = UnixListener::bind(&staging)
             .map_err(|e| Error::Ipc(format!("binding {}: {e}", path.display())))?;
 
-        set_mode(path, mode)?;
+        let prepared = set_mode(&staging, mode).and_then(|()| match gid {
+            Some(gid) => std::os::unix::fs::chown(&staging, None, Some(gid)).map_err(|e| {
+                Error::Ipc(format!(
+                    "giving {} to group {}: {e}",
+                    path.display(),
+                    group.unwrap_or_default()
+                ))
+            }),
+            None => Ok(()),
+        });
+
+        // The rename replaces a stale socket from a killed agent in the same
+        // step, so there is no moment with nothing at `path` either.
+        let placed = prepared.and_then(|()| {
+            std::fs::rename(&staging, path)
+                .map_err(|e| Error::Ipc(format!("placing {}: {e}", path.display())))
+        });
+
+        if let Err(e) = placed {
+            let _ = std::fs::remove_file(&staging);
+            return Err(e);
+        }
 
         let (events, _) = tokio::sync::broadcast::channel(64);
         let (commands, command_rx) = mpsc::channel(8);
@@ -431,9 +463,131 @@ async fn write_line(
     Ok(())
 }
 
+/// Where the socket is bound before it is renamed into place: beside the real
+/// one, so the rename cannot cross a filesystem.
+fn staging_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.binding", std::process::id()));
+
+    path.with_file_name(name)
+}
+
+/// The gid for `ipc.group`: a group name, or a number.
+fn gid_of(group: &str) -> Result<u32, Error> {
+    if let Ok(gid) = group.parse::<u32>() {
+        return Ok(gid);
+    }
+
+    let unknown = || Error::Ipc(format!("ipc.group {group:?} is not a group on this system"));
+
+    let name = std::ffi::CString::new(group).map_err(|_| unknown())?;
+    let mut buffer = vec![0u8; 1024];
+
+    loop {
+        // SAFETY: `entry` is plain data for getgrnam_r to fill in, `name` is
+        // NUL-terminated, and `buffer` is as long as it is said to be. On
+        // success `found` is either null or points at `entry`, and only the
+        // gid -- an integer, not one of its pointers -- is read from it.
+        let (status, gid) = unsafe {
+            let mut entry: libc::group = std::mem::zeroed();
+            let mut found: *mut libc::group = std::ptr::null_mut();
+
+            let status = libc::getgrnam_r(
+                name.as_ptr(),
+                &mut entry,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut found,
+            );
+
+            (status, (!found.is_null()).then_some(entry.gr_gid))
+        };
+
+        match (status, gid) {
+            (0, Some(gid)) => return Ok(gid),
+            // A group with more members than the buffer holds.
+            (libc::ERANGE, _) if buffer.len() < 1024 * 1024 => {
+                buffer.resize(buffer.len() * 4, 0);
+            }
+            _ => return Err(unknown()),
+        }
+    }
+}
+
 fn set_mode(path: &Path, mode: u32) -> Result<(), Error> {
     use std::os::unix::fs::PermissionsExt;
 
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
         .map_err(|e| Error::Ipc(format!("chmod {}: {e}", path.display())))
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+
+    use super::*;
+
+    fn shared() -> Arc<Mutex<Shared>> {
+        Arc::new(Mutex::new(Shared::default()))
+    }
+
+    /// `group` was documented as half of the socket's access control and was
+    /// never applied. The test process's own group is the one group it is
+    /// certain to be allowed to give a file to.
+    #[tokio::test]
+    async fn the_socket_gets_its_mode_and_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+
+        let gid = std::fs::metadata(dir.path()).unwrap().gid();
+
+        let _bound = Ipc::bind(&path, 0o660, Some(&gid.to_string()), shared())
+            .await
+            .unwrap();
+
+        let metadata = std::fs::metadata(&path).unwrap();
+
+        assert!(metadata.file_type().is_socket());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o660);
+        assert_eq!(metadata.gid(), gid);
+
+        // Nothing but the socket: the name it was bound under is gone.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// Starting anyway would leave the socket with the agent's own group,
+    /// which is the outcome the setting exists to prevent.
+    #[tokio::test]
+    async fn an_unknown_group_stops_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+
+        let error = match Ipc::bind(&path, 0o660, Some("no-such-group-here"), shared()).await {
+            Ok(_) => panic!("bound with a group that does not exist"),
+            Err(e) => e,
+        };
+
+        assert!(error.to_string().contains("no-such-group-here"), "{error}");
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_stale_socket_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert!(path.exists());
+
+        let _bound = Ipc::bind(&path, 0o600, None, shared()).await.unwrap();
+
+        assert!(UnixStream::connect(&path).await.is_ok());
+    }
+
+    #[test]
+    fn a_group_is_found_by_name() {
+        assert_eq!(gid_of("root").unwrap(), 0);
+        assert_eq!(gid_of("1234").unwrap(), 1234);
+        assert!(gid_of("no-such-group-here").is_err());
+    }
 }
