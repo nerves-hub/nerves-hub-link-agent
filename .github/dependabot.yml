@@ -1,0 +1,36 @@
+# Dependency updates, as pull requests.
+#
+# Weekly rather than daily: this is a device agent with a deliberately small
+# dependency tree, and the point is that an advisory does not sit unnoticed,
+# not that every patch release lands the day it is cut. Security updates are
+# not held for the schedule; GitHub opens those as soon as it knows.
+version: 2
+
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    # One pull request for the routine bumps. A fix for an advisory still
+    # arrives by itself, so it can be merged without the rest.
+    groups:
+      cargo:
+        applies-to: version-updates
+        patterns: ["*"]
+
+  # The workflows pin each action to a commit. This is what moves the pins:
+  # it reads the version in the comment beside each one.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # The base images, and nothing else in the Dockerfile. fwup and u-boot are
+  # downloaded by version with a checksum, which Dependabot cannot see.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: monthly
