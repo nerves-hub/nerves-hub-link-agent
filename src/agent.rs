@@ -437,10 +437,14 @@ impl Agent {
             ))
             .await?;
 
-        let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(
-            self.config.server.heartbeat_interval_secs,
-        ));
+        let heartbeat_interval =
+            std::time::Duration::from_secs(self.config.server.heartbeat_interval_secs);
+        let mut heartbeat = tokio::time::interval(heartbeat_interval);
         heartbeat.tick().await;
+
+        // When the server was last heard from. It answers every heartbeat, so
+        // on a live socket this is never much older than one interval.
+        let mut last_heard = tokio::time::Instant::now();
 
         // Ticks whether or not logging is on. A timer the session already has
         // to hold costs nothing next to a second branch through every join.
@@ -462,6 +466,8 @@ impl Agent {
                     let Some(message) = incoming? else {
                         return Ok(());
                     };
+
+                    last_heard = tokio::time::Instant::now();
 
                     match link.handle(&message) {
                         Action::Joined(update) => {
@@ -590,6 +596,20 @@ impl Agent {
                 }
 
                 _ = heartbeat.tick() => {
+                    // Two heartbeats sent and neither answered. A connection
+                    // that died without a reset -- a NAT that forgot it, a
+                    // server that was powered off -- accepts writes into the
+                    // kernel's buffer for many minutes before TCP gives up,
+                    // and until then nothing here fails. The device looks
+                    // connected to itself and offline to everyone else, and
+                    // misses whatever was sent in between.
+                    if silent_too_long(last_heard.elapsed(), heartbeat_interval) {
+                        return Err(Error::Connection(format!(
+                            "nothing from the server in {}s, across two heartbeats",
+                            last_heard.elapsed().as_secs()
+                        )));
+                    }
+
                     transport.send(&link.heartbeat()).await?;
                 }
 
@@ -1247,6 +1267,12 @@ async fn next_install_event(install: &mut Option<InstallSession>) -> InstallEven
     }
 }
 
+/// Whether the server has been quiet for long enough to call the socket dead:
+/// two heartbeat intervals, which is two heartbeats it did not answer.
+fn silent_too_long(silent: std::time::Duration, heartbeat: std::time::Duration) -> bool {
+    !heartbeat.is_zero() && silent >= heartbeat * 2
+}
+
 /// Completes at `deadline`, or never if there is not one.
 ///
 /// Parking rather than completing is what lets this sit in the `select!` with
@@ -1391,5 +1417,24 @@ fn reboot_decision(response: Response) -> Option<RebootDecision> {
             result: ResponseBody::Reboot(decision),
         } => Some(decision),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::silent_too_long;
+
+    #[test]
+    fn two_unanswered_heartbeats_is_a_dead_socket() {
+        let heartbeat = Duration::from_secs(30);
+
+        // One late reply is a slow network, not a dead one.
+        assert!(!silent_too_long(Duration::from_secs(31), heartbeat));
+        assert!(!silent_too_long(Duration::from_secs(59), heartbeat));
+
+        assert!(silent_too_long(Duration::from_secs(60), heartbeat));
+        assert!(silent_too_long(Duration::from_secs(600), heartbeat));
     }
 }
