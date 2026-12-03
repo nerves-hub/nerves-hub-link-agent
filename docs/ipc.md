@@ -80,7 +80,8 @@ Errors carry a stable code:
 {"type":"response","id":"1","error":{"code":"not_connected","message":"no session with the server"}}
 ```
 
-`not_connected`, `unknown_method`, `controller_taken`, `unsupported`.
+`not_connected`, `unknown_method`, `controller_taken`, `unsupported`,
+`mark_valid_failed`, `reboot_refused`, `agent_stopping`.
 
 ## Agent → application
 

@@ -42,8 +42,8 @@ pub struct Shared {
 #[derive(Debug)]
 pub enum Command {
     MarkValid(oneshot::Sender<Result<(), String>>),
-    /// Answered before the reboot starts, with a refusal if this is not a
-    /// moment the agent will reboot in.
+    /// Answered before the reboot starts, or with a refusal if the agent will
+    /// not reboot now.
     Reboot {
         reason: Option<String>,
         reply: oneshot::Sender<Result<(), String>>,

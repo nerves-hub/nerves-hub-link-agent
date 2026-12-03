@@ -228,6 +228,9 @@ pub struct Agent {
     /// This boot's ID, which is what makes `awaiting_reboot` safe to keep in a
     /// file. `None` off Linux, where nothing is kept.
     boot_id: Option<String>,
+    /// A boot was marked valid while there was no session to say so on. Said
+    /// on the next join.
+    validation_unreported: bool,
 }
 
 /// A running shell and the output still to be sent from it.
@@ -332,6 +335,7 @@ impl Agent {
             tool_name,
             awaiting_reboot,
             boot_id,
+            validation_unreported: false,
         })
     }
 
@@ -365,12 +369,44 @@ impl Agent {
                 .unwrap_or(5);
 
             log::info!("reconnecting in {backoff}s");
-            tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
+
+            let backoff = tokio::time::sleep(std::time::Duration::from_secs(backoff));
+            tokio::pin!(backoff);
+
+            // Applications are answered while the agent waits, not only once
+            // it is connected. A device with no network would otherwise leave
+            // `agent-ctl reboot` and `mark-valid` waiting for a session that
+            // may never come.
+            loop {
+                tokio::select! {
+                    _ = &mut backoff => break,
+                    command = self.commands.recv() => match command {
+                        Some(command) => self.serve_offline(command).await,
+                        None => return Ok(()),
+                    },
+                }
+            }
         }
     }
 
     async fn session(&mut self) -> Result<(), Error> {
-        let mut transport = Transport::connect(&self.config, &self.identifier).await?;
+        // Owned copies, so that connecting does not borrow the agent and an
+        // application can be answered while it is still going on.
+        let config = self.config.clone();
+        let identifier = self.identifier.clone();
+
+        let connecting = Transport::connect(&config, &identifier);
+        tokio::pin!(connecting);
+
+        let mut transport = loop {
+            tokio::select! {
+                connected = &mut connecting => break connected?,
+                command = self.commands.recv() => match command {
+                    Some(command) => self.serve_offline(command).await,
+                    None => return Ok(()),
+                },
+            }
+        };
         let mut link = Link::new(DEVICE_API_VERSION, self.tool_name, &self.config.extensions);
 
         // Cached rather than asked for, when an install has the tool. What the
@@ -471,6 +507,10 @@ impl Agent {
                                 firmware.uuid_or_unknown()
                             );
                             self.set_connection(ConnectionState::Connected).await;
+
+                            if std::mem::take(&mut self.validation_unreported) {
+                                let _ = transport.send(&link.firmware_validated()).await;
+                            }
 
                             // Extensions are not joined here. The platform
                             // answers this join with `extensions:get`, which
@@ -710,11 +750,10 @@ impl Agent {
                         }
 
                         Some(Command::Reboot { reason, reply }) => {
-                            // The same rule an operator's reboot gets, a few
-                            // arms up: rebooting now would leave a
-                            // half-written slot. The application is told,
-                            // because unlike the operator it is waiting for
-                            // an answer and can ask again.
+                            // Same rule as an operator's reboot: rebooting now
+                            // would leave a half-written slot. Unlike the
+                            // operator, the application is waiting for an
+                            // answer, so it is told and can ask again.
                             if self.install.is_some() {
                                 log::warn!(
                                     "an application asked to reboot mid-install; refusing until it finishes"
@@ -732,6 +771,48 @@ impl Agent {
 
                         None => return Ok(()),
                     }
+                }
+            }
+        }
+    }
+
+    /// Answer an application while there is no session.
+    ///
+    /// The same answers the session loop gives, without the part that tells
+    /// NervesHub. Neither marking a boot valid nor rebooting needs the
+    /// network, and a device that has lost it is the one most likely to be
+    /// asked for either.
+    async fn serve_offline(&mut self, command: Command) {
+        match command {
+            Command::MarkValid(reply) => {
+                let result = match self.tool.as_mut() {
+                    Some(tool) => tool.mark_valid().map_err(|e| e.to_string()),
+                    None => Err("an install is in progress".to_string()),
+                };
+
+                if result.is_ok() {
+                    self.validation_unreported = true;
+                    self.ipc
+                        .update_shared(|s| s.pending_validation = false)
+                        .await;
+                }
+
+                let _ = reply.send(result);
+            }
+
+            Command::Reboot { reason, reply } => {
+                if self.install.is_some() {
+                    log::warn!(
+                        "an application asked to reboot mid-install; refusing until it finishes"
+                    );
+
+                    let _ = reply.send(Err(
+                        "an install is in progress; ask again once it has finished".into(),
+                    ));
+                } else {
+                    let _ = reply.send(Ok(()));
+                    self.reboot(reason.as_deref().unwrap_or("an application asked"))
+                        .await;
                 }
             }
         }
