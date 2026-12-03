@@ -709,9 +709,25 @@ impl Agent {
                             let _ = reply.send(result);
                         }
 
-                        Some(Command::Reboot { reason }) => {
-                            let _ = transport.send(&link.rebooting()).await;
-                            self.reboot(reason.as_deref().unwrap_or("an application asked")).await;
+                        Some(Command::Reboot { reason, reply }) => {
+                            // The same rule an operator's reboot gets, a few
+                            // arms up: rebooting now would leave a
+                            // half-written slot. The application is told,
+                            // because unlike the operator it is waiting for
+                            // an answer and can ask again.
+                            if self.install.is_some() {
+                                log::warn!(
+                                    "an application asked to reboot mid-install; refusing until it finishes"
+                                );
+
+                                let _ = reply.send(Err(
+                                    "an install is in progress; ask again once it has finished".into(),
+                                ));
+                            } else {
+                                let _ = reply.send(Ok(()));
+                                let _ = transport.send(&link.rebooting()).await;
+                                self.reboot(reason.as_deref().unwrap_or("an application asked")).await;
+                            }
                         }
 
                         None => return Ok(()),

@@ -50,7 +50,7 @@ format it does not understand.
 | --- | --- |
 | `status` | connection state, identifier, running firmware, update in flight, whether validation is still owed |
 | `mark_valid` | `{}` |
-| `reboot` | `{}` — does not return; the agent tells NervesHub, then reboots |
+| `reboot` | `{}`, after which the agent tells NervesHub and reboots. Refused with `reboot_refused` while an update is being installed |
 | `subscribe` | `{}` |
 | `metrics` | `{}` |
 

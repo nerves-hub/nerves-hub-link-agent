@@ -42,7 +42,12 @@ pub struct Shared {
 #[derive(Debug)]
 pub enum Command {
     MarkValid(oneshot::Sender<Result<(), String>>),
-    Reboot { reason: Option<String> },
+    /// Answered before the reboot starts, with a refusal if this is not a
+    /// moment the agent will reboot in.
+    Reboot {
+        reason: Option<String>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
 }
 
 type Pending = (Method, oneshot::Sender<Response>);
@@ -383,10 +388,23 @@ impl Ipc {
             }
 
             Method::Reboot { reason } => {
-                let _ = self.commands.send(Command::Reboot { reason }).await;
+                let (reply, answer) = oneshot::channel();
 
-                Response::Ok {
-                    result: ResponseBody::Empty {},
+                if self
+                    .commands
+                    .send(Command::Reboot { reason, reply })
+                    .await
+                    .is_err()
+                {
+                    return error("agent_stopping", "the agent is shutting down");
+                }
+
+                match answer.await {
+                    Ok(Ok(())) => Response::Ok {
+                        result: ResponseBody::Empty {},
+                    },
+                    Ok(Err(message)) => error("reboot_refused", &message),
+                    Err(_) => error("agent_stopping", "the agent is shutting down"),
                 }
             }
 
