@@ -318,10 +318,9 @@ async fn write_script(
 /// So the name carries a counter as well, which cannot repeat within a process,
 /// alongside the pid and clock which separate one process from another.
 ///
-/// The directory is created rather than found, and created private. With
-/// `create_dir_all` followed by a `chmod`, a directory someone else had made
-/// first under a shared `work_dir` was accepted, and one the agent made was
-/// open to the umask until the second call.
+/// The directory is created with mode `0700` and must not already exist, so
+/// one made first by someone else under a shared `work_dir` is an error rather
+/// than reused, and it is never open to the umask.
 async fn tempdir(base: &std::path::Path) -> Result<std::path::PathBuf, std::io::Error> {
     use std::sync::atomic::{AtomicU64, Ordering};
 
