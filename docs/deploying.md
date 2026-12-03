@@ -48,6 +48,7 @@ scripts, so it has no business running as root. It needs:
 | a state directory | `StateDirectory=` gives it `/var/lib/nerves-hub-link-agent`, which a restart of the service leaves alone. Support scripts run there, and an installed update waiting for its reboot is remembered there (`reboot.state_file`) |
 | write access to the update target | For fwup, group access to the block device. For RAUC, membership of whatever group owns the slots, or let `rauc service` (which does run as root) own the write |
 | the bootloader environment | `fw_setenv` writes it, so the same group access again |
+| read access to its config | `0640`, owned by `root` with the service user's group. The file holds the shared secret, so other accounts should not be able to read it; the agent warns at startup if everyone can. Support scripts and the remote shell run as the service user and can read it whatever its mode |
 | `sudo reboot` | one sudoers rule, below |
 
 **Somewhere the identifier survives an update.** An update overwrites the whole

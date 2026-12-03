@@ -32,10 +32,18 @@ NERVES_HUB_LINK_AGENT_CARGO_BUILD_OPTS = --no-default-features --features fwup
 NERVES_HUB_LINK_AGENT_USERS = agent -1 agent -1 * - - - NervesHub agent
 
 define NERVES_HUB_LINK_AGENT_INSTALL_CONFIG
-	$(INSTALL) -D -m 0644 $(NERVES_HUB_LINK_AGENT_PKGDIR)/agent.toml \
+	$(INSTALL) -D -m 0640 $(NERVES_HUB_LINK_AGENT_PKGDIR)/agent.toml \
 		$(TARGET_DIR)/etc/nerves-hub-link-agent.toml
 endef
 NERVES_HUB_LINK_AGENT_POST_INSTALL_TARGET_HOOKS += NERVES_HUB_LINK_AGENT_INSTALL_CONFIG
+
+# The config holds the product's shared secret, which lets any identifier
+# register itself as a device of the product. Other accounts on the device,
+# the application's included, cannot read it. Anything running as the agent
+# still can, and that includes support scripts and the remote shell.
+define NERVES_HUB_LINK_AGENT_PERMISSIONS
+	/etc/nerves-hub-link-agent.toml f 0640 root agent - - - - -
+endef
 
 define NERVES_HUB_LINK_AGENT_INSTALL_INIT_SYSTEMD
 	$(INSTALL) -D -m 0644 $(NERVES_HUB_LINK_AGENT_PKGDIR)/nerves-hub-link-agent.service \
