@@ -105,14 +105,15 @@ const LOGGING_VERSION: &str = "0.1.0";
 /// How long a configured command gets to answer for an extension.
 ///
 /// These run inside the session loop, which owes the server a heartbeat every
-/// thirty seconds and is the only thing listening for an update. A GPS helper
-/// waiting on a fix that is not coming, or a VPN CLI waiting on a daemon that
-/// is not running, must not be able to hold that up.
+/// `heartbeat_interval_secs` and is the only thing listening for an update. A
+/// GPS helper waiting on a fix that is not coming, or a VPN CLI waiting on a
+/// daemon that is not running, must not be able to hold that up.
 pub const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Run a configured shell command, giving up after [`COMMAND_TIMEOUT`].
 ///
-/// The child is killed if it overruns, and if the caller goes away first.
+/// The command and everything it started are killed if it overruns, and if
+/// the caller goes away first.
 pub(crate) async fn run_command(command: &str) -> Result<std::process::Output, String> {
     run_command_within(command, COMMAND_TIMEOUT).await
 }
@@ -121,23 +122,67 @@ async fn run_command_within(
     command: &str,
     limit: std::time::Duration,
 ) -> Result<std::process::Output, String> {
-    let child = tokio::process::Command::new("sh")
+    let mut shell = tokio::process::Command::new("sh");
+
+    shell
         .arg("-c")
         .arg(command)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+
+    // Its own group, so that giving up takes the whole command with it.
+    // `kill_on_drop` signals the shell alone, and what hangs in
+    // `tailscale status | jq` is not the shell.
+    #[cfg(unix)]
+    shell.process_group(0);
+
+    let child = shell
         .spawn()
         .map_err(|e| format!("running {command:?}: {e}"))?;
 
+    // For a caller that goes away mid-command, which the timeout below never
+    // sees.
+    let mut group = Group(child.id());
+
     match tokio::time::timeout(limit, child.wait_with_output()).await {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(e)) => Err(format!("running {command:?}: {e}")),
-        Err(_) => Err(format!(
-            "{command:?} did not finish within {:?} and was killed",
-            limit
-        )),
+        Ok(finished) => {
+            // Reaped, so the id is no longer this command's to signal.
+            group.0 = None;
+
+            finished.map_err(|e| format!("running {command:?}: {e}"))
+        }
+        Err(_) => {
+            group.kill();
+
+            Err(format!(
+                "{command:?} did not finish within {limit:?} and was killed"
+            ))
+        }
+    }
+}
+
+/// A command's process group, killed if this is dropped while it still runs.
+struct Group(Option<u32>);
+
+impl Group {
+    fn kill(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0.take() {
+            // SAFETY: killpg takes two integers and touches no memory. The id
+            // is the group `process_group(0)` made for a child that has not
+            // been reaped, so nothing else can hold it.
+            unsafe {
+                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.kill();
     }
 }
 
@@ -324,6 +369,8 @@ impl Extensions {
 mod tests {
     use super::*;
 
+    use crate::config::{ExtensionToggle, Extensions as Config};
+
     #[tokio::test]
     async fn a_command_that_hangs_is_given_up_on() {
         let error = run_command_within("sleep 600", std::time::Duration::from_millis(200))
@@ -339,7 +386,41 @@ mod tests {
 
         assert_eq!(output.stdout, b"hello");
     }
-    use crate::config::{ExtensionToggle, Extensions as Config};
+
+    /// What hangs is rarely the shell. It is the thing the shell started.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn giving_up_takes_the_whole_command_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+
+        let command = format!("sleep 600 & echo $! > {}; wait", pidfile.display());
+
+        let _ = run_command_within(&command, std::time::Duration::from_millis(300)).await;
+
+        let pid = std::fs::read_to_string(&pidfile).unwrap();
+        let stat = std::path::PathBuf::from(format!("/proc/{}/stat", pid.trim()));
+
+        for _ in 0..50 {
+            let gone = match std::fs::read_to_string(&stat) {
+                Err(_) => true,
+                Ok(stat) => stat
+                    .rsplit(')')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .starts_with('Z'),
+            };
+
+            if gone {
+                return;
+            }
+
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        panic!("the command's child {} outlived it", pid.trim());
+    }
 
     fn config(health: bool, shell: bool) -> Config {
         Config {

@@ -42,13 +42,31 @@ impl NetworkIdentity {
     /// report. A device running Tailscale but not WireGuard should not lose its
     /// Tailscale identity because `wg` is not installed — and on a device where
     /// nothing resolves, an empty list is still a true answer.
+    ///
+    /// The sources are resolved at once, not in turn. Each command has its own
+    /// time limit, and the session loop waits on this: one after another, four
+    /// commands waiting on a daemon that is down would hold it for four limits.
     pub async fn report(&self) -> Value {
+        let resolving: Vec<_> = self
+            .sources
+            .iter()
+            .cloned()
+            .map(|source| {
+                tokio::spawn(async move {
+                    let resolved = resolve(&source).await;
+                    (source.service, resolved)
+                })
+            })
+            .collect();
+
         let mut identities = Vec::new();
 
-        for source in &self.sources {
-            match resolve(source).await {
-                Ok(identity) => identities.push(identity),
-                Err(e) => log::warn!("network_identity: {} — {e}", source.service),
+        // Collected in the order they were configured.
+        for task in resolving {
+            match task.await {
+                Ok((_, Ok(identity))) => identities.push(identity),
+                Ok((service, Err(e))) => log::warn!("network_identity: {service} — {e}"),
+                Err(e) => log::warn!("network_identity: {e}"),
             }
         }
 
@@ -137,6 +155,37 @@ mod tests {
             instance: None,
             details: BTreeMap::new(),
         }
+    }
+
+    /// One limit for the report, however many sources it has.
+    #[tokio::test]
+    async fn sources_are_resolved_at_once() {
+        let sources = (0..4)
+            .map(|n| IdentitySource {
+                command: Some(format!("sleep 0.5; echo key-{n}")),
+                ..source("wireguard")
+            })
+            .collect();
+
+        let identity = NetworkIdentity { sources };
+        let started = std::time::Instant::now();
+
+        let report = identity.report().await;
+
+        let reported: Vec<_> = report["identities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|identity| identity["identifier"].as_str().unwrap().to_string())
+            .collect();
+
+        // All of them, in the order configured, in about the time of one.
+        assert_eq!(reported, ["key-0", "key-1", "key-2", "key-3"]);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1500),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
