@@ -79,9 +79,9 @@ impl Transport {
         let connector = tls_connector(config)?;
 
         // Nothing NervesHub sends is large: an update is a URL and some
-        // metadata, a support script is a page of shell. tungstenite's own
-        // limit is 64 MiB a message, which is that much memory a server, or
-        // whatever is standing in for one, can make a small device find.
+        // metadata, a support script is a page of shell. tungstenite defaults
+        // to 64 MiB a message, buffered whole, which lets a server or anything
+        // impersonating one exhaust a small device's memory.
         let limits = WebSocketConfig {
             max_message_size: Some(MAX_MESSAGE_BYTES),
             max_frame_size: Some(MAX_MESSAGE_BYTES),
