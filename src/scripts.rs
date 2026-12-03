@@ -286,19 +286,24 @@ async fn write_script(
     text: &str,
     executable: bool,
 ) -> Result<(), std::io::Error> {
-    let mut file = tokio::fs::File::create(path).await?;
+    let mut options = tokio::fs::OpenOptions::new();
+
+    // `create_new`, so a file or a symlink already at this path is an error
+    // rather than something to write through.
+    options.write(true).create_new(true);
+
+    // The owner alone, from the moment it exists. A script is as likely as
+    // anything on the device to have a credential pasted into it.
+    #[cfg(unix)]
+    options.mode(if executable { 0o700 } else { 0o600 });
+
+    #[cfg(not(unix))]
+    let _ = executable;
+
+    let mut file = options.open(path).await?;
     file.write_all(text.as_bytes()).await?;
     file.flush().await?;
     drop(file);
-
-    if executable {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).await?;
-        }
-    }
 
     Ok(())
 }
@@ -308,12 +313,14 @@ async fn write_script(
 /// Two scripts can be in flight at once and must not share a path. The clock
 /// alone is not enough for that: `SystemTime::now()` is not guaranteed to
 /// advance between two calls, and on a fast machine two scripts starting
-/// together get the same reading and then the same directory — where the second
-/// one's `create_dir_all` succeeds on the first one's directory and they
-/// overwrite each other's `script` file.
+/// together get the same reading and then the same directory.
 ///
 /// So the name carries a counter as well, which cannot repeat within a process,
 /// alongside the pid and clock which separate one process from another.
+///
+/// The directory is created with mode `0700` and must not already exist, so
+/// one made first by someone else under a shared `work_dir` is an error rather
+/// than reused, and it is never open to the umask.
 async fn tempdir(base: &std::path::Path) -> Result<std::path::PathBuf, std::io::Error> {
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -331,14 +338,14 @@ async fn tempdir(base: &std::path::Path) -> Result<std::path::PathBuf, std::io::
 
     let directory = base.join(unique);
 
-    tokio::fs::create_dir_all(&directory).await?;
+    tokio::fs::create_dir_all(base).await?;
+
+    let mut builder = tokio::fs::DirBuilder::new();
 
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
+    builder.mode(0o700);
 
-        tokio::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).await?;
-    }
+    builder.create(&directory).await?;
 
     Ok(directory)
 }
@@ -562,6 +569,26 @@ mod tests {
 
         assert_eq!(outcome.result, "error");
         assert!(outcome.output.contains("did not finish"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_script_is_private_to_the_agent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = tempfile::tempdir().unwrap();
+        let directory = tempdir(base.path()).await.unwrap();
+        let path = directory.join("script");
+
+        write_script(&path, "echo", false).await.unwrap();
+
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        assert_eq!(mode(&directory), 0o700);
+        assert_eq!(mode(&path), 0o600);
+
+        // Something already at the path is refused, not written through.
+        assert!(write_script(&path, "echo", false).await.is_err());
     }
 
     #[tokio::test]
