@@ -20,12 +20,21 @@
 //! different fixes. And with no `public_key` configured it is the only check
 //! there is.
 //!
-//! So it has to come before the new slot is made active, which streaming makes
-//! awkward: the digest is not known until the last byte, and fwup has the
-//! archive by then. The agent therefore holds back the end of the archive, see
-//! [`HELD_BACK`], and releases it only when the digest matches. An archive
-//! that fails the check has been written into the inactive slot and goes no
-//! further.
+//! So it should come before the new slot is made active, which streaming
+//! makes awkward: the digest is not known until the last byte, and fwup has the
+//! archive by then. The agent holds back the end of the archive, see
+//! [`HELD_BACK`], and releases it only when the digest matches.
+//!
+//! That stops an archive that is merely wrong: the wrong file, a stale object,
+//! a transfer that was altered without regard to how the agent works. It does
+//! not stop one built to get past it. Whoever serves the archive chooses its
+//! layout, and one with more than [`HELD_BACK`] bytes after the start of its
+//! central directory, which a maximum-length zip comment is enough for, is
+//! activated before the digest is known. Being certain would mean hashing the
+//! whole archive before fwup saw any of it, which is the staging this tool
+//! exists to avoid. Against a firmware source that is hostile and not merely
+//! unreliable, the control is `public_key`: fwup checks that signature before
+//! it writes anything.
 //!
 //! # Deltas
 //!
@@ -285,10 +294,10 @@ impl Fwup {
             message: format!("the transfer task failed: {e}"),
         })??;
 
-        // Checked a second time, and this one should be unreachable: `feed`
-        // withholds the end of an archive whose checksum is wrong, so fwup
-        // cannot have succeeded with one. If it ever has, the slot it wrote
-        // is not one to reboot into, and saying so beats assuming.
+        // Checked a second time. `feed` withholds the end of an archive whose
+        // checksum is wrong, so fwup should not have succeeded with one, but
+        // an archive can be laid out so that it does. Either way the install
+        // is reported as failed and the agent does not reboot into it.
         if let Some(expected) = update.checksum.as_deref() {
             if !expected.eq_ignore_ascii_case(&transferred.digest) {
                 return Err(Error::Download(format!(
@@ -356,21 +365,21 @@ struct Transferred {
 
 /// How much of the archive's end is kept from fwup until the checksum is known.
 ///
-/// fwup runs a task's `on-finish` -- the step that makes the new slot the one
-/// to boot -- when it reaches the zip's central directory, which is the last
-/// thing in the file. Holding that back means a wrong archive can be written
-/// into the inactive slot but cannot be switched to. The central directory is
-/// about a hundred bytes per file, so this covers an archive of several hundred
-/// files; 22 bytes, the end record alone, was measured not to be enough.
+/// fwup runs a task's `on-finish`, the step that makes the new slot the one to
+/// boot, when it reaches the zip's central directory. In an archive fwup made
+/// that is the last thing in the file and about a hundred bytes per entry, so
+/// this covers several hundred entries. 22 bytes, the end record alone, was
+/// measured not to be enough.
+///
+/// A size, not a parse of the archive, and so only as good as the assumption
+/// that the tail is short. See the module docs for what that leaves open.
 const HELD_BACK: usize = 64 * 1024;
 
 /// Stream the response body into fwup, hashing on the way past.
 ///
 /// The last [`HELD_BACK`] bytes are released only once the whole archive has
-/// been hashed and the digest matches `expected`. Checking after fwup had
-/// finished meant a failed check was reported about a slot that was already
-/// active: the install was called a failure and the next reboot, whoever asked
-/// for it, booted the firmware that had just failed it.
+/// been hashed and the digest matches `expected`. On a mismatch they are not
+/// released at all, and fwup fails on an archive that ends early.
 async fn feed(
     mut response: crate::http::Response,
     mut stdin: tokio::process::ChildStdin,
@@ -428,13 +437,14 @@ async fn feed(
     if open {
         if let Some(expected) = expected.as_deref() {
             if !expected.eq_ignore_ascii_case(&digest) {
-                // Dropping stdin here ends the archive short of its central
-                // directory. fwup fails on the truncation and never reaches
-                // `on-finish`.
+                // Dropping stdin here ends the archive early. For an archive
+                // whose central directory was still being held, fwup fails
+                // on the truncation without reaching `on-finish`.
                 drop(stdin);
 
                 return Err(Error::Download(format!(
-                    "checksum mismatch: expected {expected}, got {digest};                      the end of the archive was withheld, so the new slot was not activated"
+                    "checksum mismatch: expected {expected}, got {digest}; \
+                     the end of the archive was withheld from fwup"
                 )));
             }
         }

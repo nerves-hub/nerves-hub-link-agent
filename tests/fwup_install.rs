@@ -125,14 +125,54 @@ async fn a_checksum_that_does_not_match_is_reported() {
         "unhelpful error: {error}"
     );
 
-    // Reporting the mismatch is half of it. The archive was a perfectly good
-    // one as far as fwup could tell, and this used to pass with slot B already
-    // live: the install "failed" and the next reboot booted what failed it.
+    // fwup accepts this archive, so only the checksum stands between it and
+    // the boot slot.
     assert_eq!(
         live_slot(&disk),
         ROOTFS_A_LBA,
         "an archive that failed its checksum was made the active slot"
     );
+}
+
+/// The same, with an archive several times the size of what is held back, so
+/// that fwup has been given most of it and written the slot by the time the
+/// digest is known. The small archive above never reaches fwup at all.
+#[tokio::test]
+#[ignore = "needs fwup; run in the container"]
+async fn a_large_archive_that_fails_its_checksum_is_written_but_not_activated() {
+    let work = scratch("checksum-large");
+
+    let v1 = build_archive(&work, "1", "0.1.0");
+    let v2 = build_incompressible_archive(&work, "2", "0.2.0");
+
+    assert!(
+        std::fs::metadata(&v2).unwrap().len() > 512 * 1024,
+        "the archive has to be much larger than the tail the agent holds back"
+    );
+
+    let disk = work.join("disk.img");
+    factory_write(&disk, &v1);
+
+    let (url, _server) = serve(&v2).await;
+    let mut fwup = tool(&disk);
+
+    let mut payload = update(&url, &std::fs::read(&v2).unwrap());
+    payload.checksum = Some("0".repeat(64));
+
+    let error = fwup
+        .install_async(
+            &payload,
+            &nerves_hub_link_agent::http::Client::with_native_roots().unwrap(),
+            |_, _| {},
+        )
+        .await
+        .expect_err("a wrong checksum should not be reported as success");
+
+    assert!(
+        error.to_string().contains("checksum mismatch"),
+        "unhelpful error: {error}"
+    );
+    assert_eq!(live_slot(&disk), ROOTFS_A_LBA);
 }
 
 #[tokio::test]
@@ -240,6 +280,10 @@ fn build_archive(work: &Path, marker: &str, version: &str) -> PathBuf {
         .set_len(1024 * 1024)
         .unwrap();
 
+    package(work, &rootfs, marker, version)
+}
+
+fn package(work: &Path, rootfs: &Path, marker: &str, version: &str) -> PathBuf {
     let out = work.join(format!("v{marker}.fw"));
 
     let status = Command::new("fwup")
@@ -247,7 +291,7 @@ fn build_archive(work: &Path, marker: &str, version: &str) -> PathBuf {
         .arg(conf_path())
         .arg("-o")
         .arg(&out)
-        .env("ROOTFS_PATH", &rootfs)
+        .env("ROOTFS_PATH", rootfs)
         .env("NH_PRODUCT", "test-product")
         .env("NH_VERSION", version)
         .env("NH_PLATFORM", "test")
@@ -258,6 +302,29 @@ fn build_archive(work: &Path, marker: &str, version: &str) -> PathBuf {
     assert!(status.success(), "fwup -c failed");
 
     out
+}
+
+/// The same archive with a rootfs that does not compress, so the .fw is about
+/// as large as the rootfs.
+fn build_incompressible_archive(work: &Path, marker: &str, version: &str) -> PathBuf {
+    let rootfs = work.join(format!("rootfs-{marker}.bin"));
+
+    // A fixed xorshift stream: nothing deflate can shorten, and the same
+    // bytes on every run.
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut contents = format!("rootfs version {marker}\n").into_bytes();
+
+    while contents.len() < 1024 * 1024 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        contents.extend_from_slice(&state.to_le_bytes());
+    }
+
+    contents.truncate(1024 * 1024);
+    std::fs::write(&rootfs, contents).unwrap();
+
+    package(work, &rootfs, marker, version)
 }
 
 fn factory_write(disk: &Path, archive: &Path) {
