@@ -62,13 +62,12 @@ impl Sandbox {
     }
 }
 
-/// A uuid as a file name, and nothing but a file name.
+/// A server-supplied uuid reduced to a single file name component.
 ///
-/// The uuid comes from the server, and `Path::join` does what it is told: one
-/// holding `../` leaves the work directory, and one starting with `/` replaces
-/// it outright. Either made "everything it writes goes here and nowhere else"
-/// untrue for anyone who could send an update, with the download as the
-/// contents of the file.
+/// Characters outside `[A-Za-z0-9_-]` become `_` and the result is cut to 64
+/// characters, so `Path::join` can neither climb out of the work directory via
+/// `../` nor replace it with an absolute path. A real uuid passes through
+/// unchanged; an empty one becomes `unknown`.
 fn file_stem(uuid: &str) -> String {
     let stem: String = uuid
         .chars()
