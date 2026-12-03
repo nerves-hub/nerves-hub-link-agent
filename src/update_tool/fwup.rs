@@ -17,7 +17,24 @@
 //! checksum NervesHub sent. That is a weaker check than fwup's and it is not
 //! redundant: it distinguishes "the transfer went wrong" from "the archive is
 //! not what this device will accept", which are different problems with
-//! different fixes.
+//! different fixes. And with no `public_key` configured it is the only check
+//! there is.
+//!
+//! So it should come before the new slot is made active, which streaming
+//! makes awkward: the digest is not known until the last byte, and fwup has the
+//! archive by then. The agent holds back the end of the archive, see
+//! [`HELD_BACK`], and releases it only when the digest matches.
+//!
+//! That stops an archive that is merely wrong: the wrong file, a stale object,
+//! a transfer that was altered without regard to how the agent works. It does
+//! not stop one built to get past it. Whoever serves the archive chooses its
+//! layout, and one with more than [`HELD_BACK`] bytes after the start of its
+//! central directory, which a maximum-length zip comment is enough for, is
+//! activated before the digest is known. Being certain would mean hashing the
+//! whole archive before fwup saw any of it, which is the staging this tool
+//! exists to avoid. Against a firmware source that is hostile and not merely
+//! unreliable, the control is `public_key`: fwup checks that signature before
+//! it writes anything.
 //!
 //! # Deltas
 //!
@@ -201,7 +218,7 @@ impl Fwup {
         // Feeding fwup and reading its progress have to happen at once: fwup
         // consumes stdin as it writes, so waiting for the transfer to finish
         // before reading stdout deadlocks as soon as the pipe buffer fills.
-        let mut feeder = tokio::spawn(feed(response, stdin));
+        let mut feeder = tokio::spawn(feed(response, stdin, update.checksum.clone()));
         let collector = tokio::spawn(collect(stderr));
 
         let mut lines = BufReader::new(stdout).lines();
@@ -277,9 +294,10 @@ impl Fwup {
             message: format!("the transfer task failed: {e}"),
         })??;
 
-        // Checked after the fact on purpose. fwup has already refused a corrupt
-        // archive by here, so reaching this and failing means something subtler:
-        // the bytes were right for fwup and wrong for what NervesHub recorded.
+        // Checked a second time. `feed` withholds the end of an archive whose
+        // checksum is wrong, so fwup should not have succeeded with one, but
+        // an archive can be laid out so that it does. Either way the install
+        // is reported as failed and the agent does not reboot into it.
         if let Some(expected) = update.checksum.as_deref() {
             if !expected.eq_ignore_ascii_case(&transferred.digest) {
                 return Err(Error::Download(format!(
@@ -345,33 +363,96 @@ struct Transferred {
     digest: String,
 }
 
+/// How much of the archive's end is kept from fwup until the checksum is known.
+///
+/// fwup runs a task's `on-finish`, the step that makes the new slot the one to
+/// boot, when it reaches the zip's central directory. In an archive fwup made
+/// that is the last thing in the file and about a hundred bytes per entry, so
+/// this covers several hundred entries. 22 bytes, the end record alone, was
+/// measured not to be enough.
+///
+/// A size, not a parse of the archive, and so only as good as the assumption
+/// that the tail is short. See the module docs for what that leaves open.
+const HELD_BACK: usize = 64 * 1024;
+
 /// Stream the response body into fwup, hashing on the way past.
+///
+/// The last [`HELD_BACK`] bytes are released only once the whole archive has
+/// been hashed and the digest matches `expected`. On a mismatch they are not
+/// released at all, and fwup fails on an archive that ends early.
 async fn feed(
     mut response: crate::http::Response,
     mut stdin: tokio::process::ChildStdin,
+    expected: Option<String>,
 ) -> Result<Transferred, Error> {
     use sha2::{Digest, Sha256};
 
     let mut hasher = Sha256::new();
     let mut bytes = 0u64;
+    let mut held: Vec<u8> = Vec::with_capacity(HELD_BACK * 2);
+
+    // fwup exited early -- a bad signature, a full device, a task that matches
+    // nothing. The broken pipe is the symptom; the reason is on stderr, and the
+    // caller reports that instead of this.
+    let closed_early = |e: &std::io::Error, bytes: u64| {
+        let early = e.kind() == std::io::ErrorKind::BrokenPipe;
+
+        if early {
+            log::debug!("fwup closed its stdin after {bytes} bytes");
+        }
+
+        early
+    };
+
+    let failed = |e: std::io::Error| Error::UpdateTool {
+        tool: "fwup",
+        message: format!("writing to fwup: {e}"),
+    };
+
+    let mut open = true;
 
     while let Some(chunk) = response.chunk().await? {
         hasher.update(&chunk);
         bytes += chunk.len() as u64;
+        held.extend_from_slice(&chunk);
 
-        if let Err(e) = stdin.write_all(&chunk).await {
-            // fwup exited early — a bad signature, a full device, a task that
-            // matches nothing. The broken pipe is the symptom; the reason is on
-            // stderr, and the caller reports that instead of this.
-            if e.kind() == std::io::ErrorKind::BrokenPipe {
-                log::debug!("fwup closed its stdin after {bytes} bytes");
-                break;
+        if held.len() > HELD_BACK {
+            let release = held.len() - HELD_BACK;
+
+            if let Err(e) = stdin.write_all(&held[..release]).await {
+                if closed_early(&e, bytes) {
+                    open = false;
+                    break;
+                }
+
+                return Err(failed(e));
             }
 
-            return Err(Error::UpdateTool {
-                tool: "fwup",
-                message: format!("writing to fwup: {e}"),
-            });
+            held.drain(..release);
+        }
+    }
+
+    let digest = format!("{:X}", hasher.finalize());
+
+    if open {
+        if let Some(expected) = expected.as_deref() {
+            if !expected.eq_ignore_ascii_case(&digest) {
+                // Dropping stdin here ends the archive early. For an archive
+                // whose central directory was still being held, fwup fails
+                // on the truncation without reaching `on-finish`.
+                drop(stdin);
+
+                return Err(Error::Download(format!(
+                    "checksum mismatch: expected {expected}, got {digest}; \
+                     the end of the archive was withheld from fwup"
+                )));
+            }
+        }
+
+        match stdin.write_all(&held).await {
+            Ok(()) => {}
+            Err(e) if closed_early(&e, bytes) => {}
+            Err(e) => return Err(failed(e)),
         }
     }
 
@@ -380,10 +461,7 @@ async fn feed(
     let _ = stdin.shutdown().await;
     drop(stdin);
 
-    Ok(Transferred {
-        bytes,
-        digest: format!("{:X}", hasher.finalize()),
-    })
+    Ok(Transferred { bytes, digest })
 }
 
 async fn collect(stderr: tokio::process::ChildStderr) -> String {
