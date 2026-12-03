@@ -21,9 +21,8 @@ RUN cargo build --release --locked --all-features
 # on every architecture rather than whichever one had a package.
 FROM debian:bookworm-slim AS fwup
 ARG FWUP_VERSION=1.16.0
-# Of the source tarball for that version, and it changes with it. fwup is the
-# program that writes the disk, in every image built from this file, so what
-# was downloaded is checked the way the u-boot stage checks its own.
+# SHA-256 of the release tarball; a version bump needs it bumped too. fwup is
+# what writes the disk in every image built from this file.
 ARG FWUP_SHA256=a07b79268247ecee134a916ab928914be2a4ecbac0bc5e5f19212ec36ecb5c21
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
