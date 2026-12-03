@@ -167,7 +167,7 @@ async fn execute(
 
     // Read as it is written, and only as much as will be sent. Collecting
     // everything first would let `yes` grow the agent until the device ran out
-    // of memory, ten seconds being plenty of time for that.
+    // of memory before the timeout fired.
     let stdout = Captured::read(child.stdout.take(), config.max_output_bytes);
     let stderr = Captured::read(child.stderr.take(), config.max_output_bytes);
 
@@ -175,8 +175,10 @@ async fn execute(
 
     match tokio::time::timeout(deadline, child.wait()).await {
         Ok(Ok(status)) => {
-            let mut text = stdout.settle().await;
-            text.push_str(&stderr.settle().await);
+            // Together, so a process holding both pipes costs one grace
+            // period and not two.
+            let (mut text, errors) = tokio::join!(stdout.settle(), stderr.settle());
+            text.push_str(&errors);
 
             let truncated = truncate(text, config.max_output_bytes);
 
@@ -213,6 +215,9 @@ async fn execute(
             // it. The child has not been waited for, so its pid, which is
             // also the group's id, cannot have been reused.
             kill_group(&child);
+            // The child itself, by the means every platform has. On unix the
+            // group signal has already reached it.
+            let _ = child.start_kill();
             let _ = child.wait().await;
 
             Outcome::failed(
@@ -257,6 +262,16 @@ struct Captured {
     reader: tokio::task::JoinHandle<()>,
 }
 
+/// The reader stops when its `Captured` goes, on every path. A dropped
+/// `JoinHandle` detaches its task, and a process that left the script's group
+/// and kept the pipe (`setsid`, a daemon that forked twice) would otherwise
+/// keep a reader alive, reading and discarding, for as long as it ran.
+impl Drop for Captured {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
 impl Captured {
     fn read<R>(stream: Option<R>, limit: usize) -> Self
     where
@@ -291,12 +306,7 @@ impl Captured {
 
     /// What was read, once the stream closes or the grace runs out.
     async fn settle(mut self) -> String {
-        if tokio::time::timeout(OUTPUT_GRACE, &mut self.reader)
-            .await
-            .is_err()
-        {
-            self.reader.abort();
-        }
+        let _ = tokio::time::timeout(OUTPUT_GRACE, &mut self.reader).await;
 
         let kept = self
             .kept
@@ -699,9 +709,8 @@ mod tests {
         panic!("the script's child {} outlived the script", pid.trim());
     }
 
-    /// The whole output used to be collected before any of it was cut, so a
-    /// script could grow the agent by whatever it could print in its ten
-    /// seconds.
+    /// Collecting all output before cutting it would let a script grow the
+    /// agent by whatever it could print before the timeout.
     #[tokio::test]
     async fn output_past_the_limit_is_dropped_as_it_arrives() {
         use tokio::io::AsyncReadExt as _;
@@ -711,6 +720,28 @@ mod tests {
         let text = captured.settle().await;
 
         assert_eq!(text.len(), 1025);
+    }
+
+    /// A process that leaves the script's group is out of reach of the
+    /// timeout's signal, and it still holds the script's pipes. The agent must
+    /// stop reading them.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_reader_does_not_outlive_its_script() {
+        let captured = Captured::read(Some(tokio::io::repeat(b'x')), 16);
+        let reader = captured.reader.abort_handle();
+
+        drop(captured);
+
+        for _ in 0..50 {
+            if reader.is_finished() {
+                return;
+            }
+
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        panic!("the reader was still running after its stream was dropped");
     }
 
     /// A script that hands its stdout to something long-lived has still
