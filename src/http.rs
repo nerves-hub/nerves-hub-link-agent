@@ -151,14 +151,13 @@ impl Client {
 
             let target = resolve(&uri, location)?;
 
-            // A redirect is the server's to choose, and one that leaves TLS
-            // hands the rest of the transfer to whatever is on the path --
-            // having been sent there by a response that was itself
-            // authenticated, which is what makes it worth refusing.
+            // An authenticated response must not hand the rest of the transfer
+            // to whoever is on the path, which is what leaving TLS would do.
             if leaves_tls(&uri, &target) {
                 return Err(Error::Download(format!(
-                    "{} redirected from https to plain http on {}, which is not followed",
+                    "{} redirected from https to {} on {}, which is not followed",
                     uri.host().unwrap_or("the server"),
+                    target.scheme_str().unwrap_or("no scheme"),
                     target.host().unwrap_or("another server")
                 )));
             }
@@ -398,6 +397,11 @@ fn resolve(base: &Uri, location: &str) -> Result<Uri, Error> {
 mod tests {
     use std::time::Instant;
 
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+
     #[test]
     fn a_redirect_may_not_leave_https() {
         let secure: Uri = "https://hub.example/firmware/1".parse().unwrap();
@@ -418,11 +422,6 @@ mod tests {
             &resolve(&plain, "http://elsewhere.example/a.fw").unwrap()
         ));
     }
-
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
-
-    use super::*;
 
     /// Short enough to keep the tests quick, long enough that a loaded machine
     /// does not mistake a slow write for a stall.
