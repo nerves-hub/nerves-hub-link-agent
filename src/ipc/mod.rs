@@ -419,14 +419,11 @@ const MAX_LINE_BYTES: usize = 64 * 1024;
 
 /// Lines from a connection, none longer than [`MAX_LINE_BYTES`].
 ///
-/// tokio's own `lines()` reads until it finds a newline however long that
-/// takes, so anything able to open the socket could send bytes without one and
-/// grow the agent until the device ran out of memory. The agent is the process
-/// that updates the device; an application misbehaving, or an observer with a
-/// bug, should not be able to take it down.
-///
-/// A line over the limit ends the connection. There is no recovering a stream
-/// that has lost its framing.
+/// Used instead of tokio's `lines()`, which buffers until a newline however
+/// long that takes, so any client able to open the socket, observers included,
+/// could exhaust the device's memory and take down the process that updates
+/// it. A line over the limit is an error that ends the connection, since a
+/// stream that has lost its framing cannot recover.
 struct Lines<R> {
     reader: BufReader<R>,
     /// The line so far. Kept here rather than in `next_line` so that a call
@@ -442,7 +439,10 @@ impl<R: tokio::io::AsyncRead + Unpin> Lines<R> {
         }
     }
 
-    /// The next line without its newline, or `None` at the end.
+    /// The next line without its `\n` or `\r\n`, or `None` at the end.
+    ///
+    /// Errors on a line over [`MAX_LINE_BYTES`]; invalid UTF-8 is replaced, not
+    /// refused.
     async fn next_line(&mut self) -> Result<Option<String>, Error> {
         loop {
             let available = self.reader.fill_buf().await?;
@@ -528,8 +528,6 @@ mod line_tests {
         assert_eq!(lines.next_line().await.unwrap(), None);
     }
 
-    /// The reader used to keep going until it found a newline, so this was a
-    /// way for any client to have the agent hold as much as it cared to send.
     #[tokio::test]
     async fn a_line_with_no_end_is_refused() {
         use tokio::io::AsyncReadExt;
