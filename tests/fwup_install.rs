@@ -124,6 +124,15 @@ async fn a_checksum_that_does_not_match_is_reported() {
         error.to_string().contains("checksum"),
         "unhelpful error: {error}"
     );
+
+    // Reporting the mismatch is half of it. The archive was a perfectly good
+    // one as far as fwup could tell, and this used to pass with slot B already
+    // live: the install "failed" and the next reboot booted what failed it.
+    assert_eq!(
+        live_slot(&disk),
+        ROOTFS_A_LBA,
+        "an archive that failed its checksum was made the active slot"
+    );
 }
 
 #[tokio::test]
