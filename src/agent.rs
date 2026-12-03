@@ -596,13 +596,11 @@ impl Agent {
                 }
 
                 _ = heartbeat.tick() => {
-                    // Two heartbeats sent and neither answered. A connection
-                    // that died without a reset -- a NAT that forgot it, a
-                    // server that was powered off -- accepts writes into the
-                    // kernel's buffer for many minutes before TCP gives up,
-                    // and until then nothing here fails. The device looks
-                    // connected to itself and offline to everyone else, and
-                    // misses whatever was sent in between.
+                    // Two heartbeats unanswered. A socket that died without a
+                    // reset (NAT expiry, server power loss) keeps accepting
+                    // writes for minutes until TCP gives up, so nothing else
+                    // here fails. Meanwhile the device thinks it is online,
+                    // NervesHub shows it offline, and anything sent is lost.
                     if silent_too_long(last_heard.elapsed(), heartbeat_interval) {
                         return Err(Error::Connection(format!(
                             "nothing from the server in {}s, across two heartbeats",
@@ -1270,7 +1268,7 @@ async fn next_install_event(install: &mut Option<InstallSession>) -> InstallEven
 /// Whether the server has been quiet for long enough to call the socket dead:
 /// two heartbeat intervals, which is two heartbeats it did not answer.
 fn silent_too_long(silent: std::time::Duration, heartbeat: std::time::Duration) -> bool {
-    !heartbeat.is_zero() && silent >= heartbeat * 2
+    silent >= heartbeat * 2
 }
 
 /// Completes at `deadline`, or never if there is not one.
