@@ -290,6 +290,10 @@ impl Rauc {
                 .collect::<Vec<_>>()
                 .join("; ");
 
+            // rauc was given the URL and may say it back. Its words go to the
+            // log, to NervesHub and to IPC subscribers.
+            let reason = without_url(&reason, url);
+
             return Err(Error::UpdateTool {
                 tool: "rauc",
                 message: format!(
@@ -316,6 +320,15 @@ impl Rauc {
             reboot_required: true,
         })
     }
+}
+
+/// `text` with every occurrence of `url` replaced by its redacted form.
+fn without_url(text: &str, url: &str) -> String {
+    if url.is_empty() {
+        return text.to_string();
+    }
+
+    text.replace(url, &crate::http::redact(url))
 }
 
 /// Major and minor from a version string, ignoring anything after them.
@@ -601,6 +614,17 @@ impl UpdateTool for Rauc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_url_rauc_repeats_loses_its_signature() {
+        let url = "https://s3.example/b.raucb?X-Amz-Signature=abc";
+
+        assert_eq!(
+            without_url(&format!("Installing `{url}` failed"), url),
+            "Installing `https://s3.example/b.raucb?…` failed"
+        );
+        assert_eq!(without_url("no url here", url), "no url here");
+    }
 
     fn status() -> Value {
         // The shape `rauc status --detailed --output-format=json` produces,

@@ -103,9 +103,12 @@ impl Transport {
                 Some(Ok(WsMessage::Text(raw))) => {
                     log::trace!("<- {raw}");
 
-                    return Message::decode(&raw)
-                        .map(Some)
-                        .map_err(|e| Error::Connection(format!("decoding {raw}: {e}")));
+                    // The frame itself is not in the error. It ends up in the
+                    // log at `warn`, and a frame can carry a presigned
+                    // firmware URL or a support script.
+                    return Message::decode(&raw).map(Some).map_err(|e| {
+                        Error::Connection(format!("decoding a {} byte frame: {e}", raw.len()))
+                    });
                 }
 
                 Some(Ok(_)) => continue,
