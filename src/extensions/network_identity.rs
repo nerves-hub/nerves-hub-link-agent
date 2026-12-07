@@ -46,27 +46,25 @@ impl NetworkIdentity {
     /// The sources are resolved at once, not in turn. Each command has its own
     /// time limit, and the session loop waits on this: one after another, four
     /// commands waiting on a daemon that is down would hold it for four limits.
+    ///
+    /// They are awaited here rather than spawned, so a caller that goes away
+    /// takes them with it, and their commands are killed then, not at their
+    /// own limit.
     pub async fn report(&self) -> Value {
-        let resolving: Vec<_> = self
-            .sources
-            .iter()
-            .cloned()
-            .map(|source| {
-                tokio::spawn(async move {
-                    let resolved = resolve(&source).await;
-                    (source.service, resolved)
-                })
-            })
-            .collect();
+        // In the order they were configured.
+        let resolved = futures_util::future::join_all(
+            self.sources
+                .iter()
+                .map(|source| async move { (source, resolve(source).await) }),
+        )
+        .await;
 
         let mut identities = Vec::new();
 
-        // Collected in the order they were configured.
-        for task in resolving {
-            match task.await {
-                Ok((_, Ok(identity))) => identities.push(identity),
-                Ok((service, Err(e))) => log::warn!("network_identity: {service} — {e}"),
-                Err(e) => log::warn!("network_identity: {e}"),
+        for (source, resolved) in resolved {
+            match resolved {
+                Ok(identity) => identities.push(identity),
+                Err(e) => log::warn!("network_identity: {}: {e}", source.service),
             }
         }
 
@@ -155,6 +153,50 @@ mod tests {
             instance: None,
             details: BTreeMap::new(),
         }
+    }
+
+    /// A report the session gives up on takes its commands with it, rather
+    /// than leaving them to run out their own limit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_report_given_up_on_kills_its_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+
+        let identity = NetworkIdentity {
+            sources: vec![IdentitySource {
+                command: Some(format!("sleep 600 & echo $! > {}; wait", pidfile.display())),
+                ..source("wireguard")
+            }],
+        };
+
+        let report = identity.report();
+        let given_up = tokio::time::timeout(std::time::Duration::from_millis(300), report).await;
+
+        assert!(
+            given_up.is_err(),
+            "the report should still have been running"
+        );
+
+        let pid = std::fs::read_to_string(&pidfile).unwrap();
+        let pid = pid.trim();
+
+        for _ in 0..50 {
+            // Empty once it is gone; `Z` while it waits to be reaped.
+            let ps = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", pid])
+                .output()
+                .unwrap();
+            let stat = String::from_utf8_lossy(&ps.stdout);
+
+            if stat.trim().is_empty() || stat.trim().starts_with('Z') {
+                return;
+            }
+
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        panic!("the command's child {pid} outlived the report");
     }
 
     /// One limit for the report, however many sources it has.

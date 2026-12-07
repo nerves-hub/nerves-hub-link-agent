@@ -82,7 +82,7 @@ tokio-tungstenite = { version = "0.24", default-features = false, features = [
     "handshake",
     "rustls-tls-native-roots",
 ] }
-futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "sink"] }
 
 # hyper directly rather than reqwest. The agent makes two kinds of request -- a
 # streaming GET for firmware and a small JSON GET for geo -- and reqwest costs
