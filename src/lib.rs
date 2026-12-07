@@ -58,6 +58,7 @@ pub mod identity;
 pub mod ipc;
 pub mod link;
 pub mod message;
+mod process_group;
 pub mod scripts;
 pub mod shared_secret;
 pub mod tls;

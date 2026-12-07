@@ -144,12 +144,11 @@ async fn run_command_within(
 
     // For a caller that goes away mid-command, which the timeout below never
     // sees.
-    let mut group = Group(child.id());
+    let mut group = crate::process_group::Group::of(&child);
 
     match tokio::time::timeout(limit, child.wait_with_output()).await {
         Ok(finished) => {
-            // Reaped, so the id is no longer this command's to signal.
-            group.0 = None;
+            group.reaped();
 
             finished.map_err(|e| format!("running {command:?}: {e}"))
         }
@@ -160,29 +159,6 @@ async fn run_command_within(
                 "{command:?} did not finish within {limit:?} and was killed"
             ))
         }
-    }
-}
-
-/// A command's process group, killed if this is dropped while it still runs.
-struct Group(Option<u32>);
-
-impl Group {
-    fn kill(&mut self) {
-        #[cfg(unix)]
-        if let Some(pid) = self.0.take() {
-            // SAFETY: killpg takes two integers and touches no memory. The id
-            // is the group `process_group(0)` made for a child that has not
-            // been reaped, so nothing else can hold it.
-            unsafe {
-                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-            }
-        }
-    }
-}
-
-impl Drop for Group {
-    fn drop(&mut self) {
-        self.kill();
     }
 }
 
@@ -387,29 +363,6 @@ mod tests {
         assert_eq!(output.stdout, b"hello");
     }
 
-    /// Wait up to a second for `pid` to be gone, and fail naming `what` if it
-    /// is still running. A zombie counts as gone: it is dead, and only waiting
-    /// for whoever inherited it to reap it.
-    #[cfg(unix)]
-    pub(super) async fn assert_gone(pid: &str, what: &str) {
-        for _ in 0..50 {
-            // Nothing once it is gone; `Z` while it waits to be reaped.
-            let ps = std::process::Command::new("ps")
-                .args(["-o", "stat=", "-p", pid])
-                .output()
-                .unwrap();
-            let stat = String::from_utf8_lossy(&ps.stdout);
-
-            if stat.trim().is_empty() || stat.trim().starts_with('Z') {
-                return;
-            }
-
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-
-        panic!("the command's child {pid} outlived {what}");
-    }
-
     /// What hangs is rarely the shell. It is the thing the shell started.
     #[cfg(unix)]
     #[tokio::test]
@@ -423,7 +376,7 @@ mod tests {
 
         let pid = std::fs::read_to_string(&pidfile).unwrap();
 
-        assert_gone(pid.trim(), "the command").await;
+        crate::process_group::assert_gone(pid.trim(), "the command").await;
     }
 
     fn config(health: bool, shell: bool) -> Config {

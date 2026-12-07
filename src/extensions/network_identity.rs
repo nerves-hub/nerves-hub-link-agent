@@ -176,7 +176,7 @@ mod tests {
 
         let pid = std::fs::read_to_string(&pidfile).unwrap();
 
-        crate::extensions::tests::assert_gone(pid.trim(), "the report").await;
+        crate::process_group::assert_gone(pid.trim(), "the report").await;
     }
 
     /// One limit for the report, however many sources it has.

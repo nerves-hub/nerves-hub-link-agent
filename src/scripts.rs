@@ -29,8 +29,8 @@
 //! has its own, shorter, deadline, and kills the whole process group — not just
 //! the child, which would leave anything the script backgrounded still running.
 //!
-//! Output is bounded as well, and bounded while it is read: `max_output_bytes`
-//! of each stream is kept and the rest discarded as it arrives.
+//! Output is bounded while it is read: `max_output_bytes` of each stream is
+//! kept and the rest discarded as it arrives.
 //!
 //! # What this is
 //!
@@ -165,6 +165,11 @@ async fn execute(
         }
     };
 
+    // Killed on every path where the script does not finish by itself: the
+    // timeout below, and a caller that goes away mid-script, which
+    // `kill_on_drop` would answer by signalling the interpreter alone.
+    let mut group = crate::process_group::Group::of(&child);
+
     // Read as it is written, and only as much as will be sent. Collecting
     // everything first would let `yes` grow the agent until the device ran out
     // of memory before the timeout fired.
@@ -175,6 +180,10 @@ async fn execute(
 
     match tokio::time::timeout(deadline, child.wait()).await {
         Ok(Ok(status)) => {
+            // It finished by itself. What it left running in the background
+            // is its own business, and the id is no longer the script's.
+            group.reaped();
+
             // Together, so a process holding both pipes costs one grace
             // period and not two.
             let (mut text, errors) = tokio::join!(stdout.settle(), stderr.settle());
@@ -209,16 +218,17 @@ async fn execute(
         Ok(Err(e)) => Outcome::failed(reference.to_string(), format!("script failed: {e}")),
 
         Err(_) => {
-            // The group, not the child. `kill_on_drop` signals one pid, so
-            // anything the script started -- a pipeline, a `sleep`, a job it
-            // put in the background -- would carry on with nothing watching
-            // it. The child has not been waited for, so its pid, which is
-            // also the group's id, cannot have been reused.
-            kill_group(&child);
+            // The group, not the child, so that a pipeline, a `sleep` or a job
+            // it put in the background does not carry on with nothing
+            // watching it.
+            group.kill();
             // The child itself, by the means every platform has. On unix the
             // group signal has already reached it.
             let _ = child.start_kill();
-            let _ = child.wait().await;
+            // Briefly. A process in uninterruptible sleep, on a hung device or
+            // flash, does not die until it leaves it, and the answer cannot
+            // wait on that. `kill_on_drop` hands the child to tokio to reap.
+            let _ = tokio::time::timeout(OUTPUT_GRACE, child.wait()).await;
 
             Outcome::failed(
                 reference.to_string(),
@@ -230,22 +240,6 @@ async fn execute(
         }
     }
 }
-
-/// Kill everything in the script's process group.
-#[cfg(unix)]
-fn kill_group(child: &tokio::process::Child) {
-    let Some(pid) = child.id() else { return };
-
-    // SAFETY: killpg takes two integers and touches no memory. The group is
-    // the one `process_group(0)` created for this child, which is still
-    // unreaped and so still owns the id.
-    unsafe {
-        libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_group(_child: &tokio::process::Child) {}
 
 /// How long a finished script's output is waited for.
 ///
@@ -668,7 +662,7 @@ mod tests {
 
     /// Killing the shell alone leaves everything it started running, with
     /// nothing watching it and nothing to stop it.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_overrun_takes_what_the_script_started_with_it() {
         let directory = tempfile::tempdir().unwrap();
@@ -684,29 +678,32 @@ mod tests {
         assert!(outcome.output.contains("did not finish"), "{outcome:?}");
 
         let pid = std::fs::read_to_string(&pidfile).unwrap();
-        let proc = std::path::PathBuf::from(format!("/proc/{}", pid.trim()));
 
-        // SIGKILL is delivered at once and reaped a moment later.
-        for _ in 0..50 {
-            let gone = match std::fs::read_to_string(proc.join("stat")) {
-                Err(_) => true,
-                // A zombie is dead; it is waiting for init to notice.
-                Ok(stat) => stat
-                    .rsplit(')')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .starts_with('Z'),
-            };
+        crate::process_group::assert_gone(pid.trim(), "the script").await;
+    }
 
-            if gone {
-                return;
-            }
+    /// A script whose caller goes away mid-run takes what it started with it,
+    /// not only the shell.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_script_given_up_on_takes_what_it_started_with_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let pidfile = directory.path().join("pid");
 
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        let config = config();
+        let script = format!("sleep 300 & echo $! > {}; wait", pidfile.display());
 
-        panic!("the script's child {} outlived the script", pid.trim());
+        let running = run(&config, "r1".into(), &script, &[]);
+        let given_up = tokio::time::timeout(std::time::Duration::from_millis(500), running).await;
+
+        assert!(
+            given_up.is_err(),
+            "the script should still have been running"
+        );
+
+        let pid = std::fs::read_to_string(&pidfile).unwrap();
+
+        crate::process_group::assert_gone(pid.trim(), "the script").await;
     }
 
     /// Collecting all output before cutting it would let a script grow the
