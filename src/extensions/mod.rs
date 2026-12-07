@@ -372,11 +372,18 @@ mod tests {
 
         let command = format!("sleep 600 & echo $! > {}; wait", pidfile.display());
 
-        let _ = run_command_within(&command, std::time::Duration::from_millis(300)).await;
+        // Seconds, so a shell slow to start still gets as far as the sleep
+        // before the limit.
+        let mut running = Box::pin(run_command_within(
+            &command,
+            std::time::Duration::from_secs(3),
+        ));
+        let pid = crate::process_group::pid_while_running(running.as_mut(), &pidfile).await;
 
-        let pid = std::fs::read_to_string(&pidfile).unwrap();
+        let error = running.await.expect_err("should time out");
+        assert!(error.contains("did not finish"), "{error}");
 
-        crate::process_group::assert_gone(pid.trim(), "the command").await;
+        crate::process_group::assert_gone(&pid, "the command").await;
     }
 
     fn config(health: bool, shell: bool) -> Config {

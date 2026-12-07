@@ -668,18 +668,21 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let pidfile = directory.path().join("pid");
 
+        // Seconds, so a shell slow to start still gets as far as the sleep
+        // before the timeout.
         let mut config = config();
-        config.timeout_secs = 1;
+        config.timeout_secs = 3;
 
         // The sleep is the shell's child, not the shell.
         let script = format!("sleep 300 & echo $! > {}; wait", pidfile.display());
 
-        let outcome = run(&config, "r1".into(), &script, &[]).await;
+        let mut running = Box::pin(run(&config, "r1".into(), &script, &[]));
+        let pid = crate::process_group::pid_while_running(running.as_mut(), &pidfile).await;
+
+        let outcome = running.await;
         assert!(outcome.output.contains("did not finish"), "{outcome:?}");
 
-        let pid = std::fs::read_to_string(&pidfile).unwrap();
-
-        crate::process_group::assert_gone(pid.trim(), "the script").await;
+        crate::process_group::assert_gone(&pid, "the script").await;
     }
 
     /// A script whose caller goes away mid-run takes what it started with it,
