@@ -878,6 +878,14 @@ impl Config {
             }
         }
 
+        // tokio's interval panics on a zero period, so this would take the
+        // agent down at its first join, with a backtrace and no sentence.
+        if self.server.heartbeat_interval_secs == 0 {
+            return Err(crate::Error::Config(
+                "server.heartbeat_interval_secs must be at least 1".into(),
+            ));
+        }
+
         // Zero would fail every download the moment it started, which looks
         // from the server like a network problem rather than a typo.
         if self.http.connect_timeout_secs == 0 || self.http.stall_timeout_secs == 0 {
@@ -1015,6 +1023,21 @@ mod tests {
 
         assert_eq!(config.http.connect_timeout_secs, 30);
         assert_eq!(config.http.stall_timeout_secs, 60);
+    }
+
+    #[test]
+    fn a_zero_heartbeat_interval_is_refused_at_load() {
+        let source = MINIMAL.replace(
+            "host = \"example.test\"",
+            "host = \"example.test\"\n        heartbeat_interval_secs = 0",
+        );
+
+        let error = Config::from_toml(&source).expect_err("should be refused");
+
+        assert!(
+            error.to_string().contains("heartbeat_interval_secs"),
+            "the error should name the setting, got: {error}"
+        );
     }
 
     #[test]
