@@ -237,9 +237,12 @@ update. The agent sends it back:
 - in every report about the update: `update_progress`, and the `started`,
   `completed`, `failed`, `ignored` and `rescheduled` status updates;
 - as `current_update_id` on every join of the `device` topic while the device
-  is still working on the update. That runs from applying it until the device
-  reboots into it, so it goes on after the install, through a reboot the
-  application defers (`reboot.policy` of `ask` or `never`).
+  is still working on the update. That runs from the moment the update
+  arrives until the device reboots into it: while the application decides
+  whether to take it (`updates.policy = "ask"`), through the install, and on
+  through a reboot the application defers (`reboot.policy` of `ask` or
+  `never`). An update the application declines stops being named once the
+  agent has reported that.
 
 NervesHub applies a report that names an update to that update, and ignores it
 if the update is no longer the one in progress, so a late report can't land on

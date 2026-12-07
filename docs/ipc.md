@@ -167,6 +167,31 @@ Fire-and-forget, sent to subscribers, never answered.
 `stage` is `downloading` or `updating`. With fwup they are genuinely different
 phases and the second is the slow one on eMMC; with RAUC streaming they overlap.
 
+## While the application decides
+
+The agent keeps its connection to NervesHub going while it waits for an
+answer: heartbeats, logs, the remote shell and support scripts carry on, and
+the answer is acted on when it arrives. An application can take all of
+`ask_timeout_secs` to answer, to show a prompt to a person for example, without
+the device dropping off NervesHub.
+
+If the connection to NervesHub drops in the meantime, the question stays open.
+The agent reconnects, tells NervesHub it is still working on that update (see
+[connecting.md](connecting.md#naming-the-update)), and reports the answer on
+the new connection. NervesHub usually offers the same update again when the
+device rejoins, and the agent doesn't ask a second time about firmware it is
+already waiting to hear about.
+
+A different update replaces the question: the agent asks about the new one,
+and drops the answer to the old one when it comes, since NervesHub no longer
+has that update open. An update that arrives while the agent is waiting to
+hear about a reboot is ignored, as one that arrives mid-install is: the device
+is still on the previous update until it reboots.
+
+A reboot needs nothing from NervesHub, so an answer to `reboot_request` that
+comes while the agent is reconnecting is carried out then, without waiting for
+the connection to come back.
+
 ## When nobody is listening
 
 Every question the agent asks has a deadline and a configured answer for each
