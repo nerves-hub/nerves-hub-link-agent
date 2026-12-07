@@ -13,7 +13,11 @@ use crate::config::Config;
 use crate::error::Error;
 
 /// The PEM certificates in `ca_certificate`, if one is configured.
-pub fn extra_root_certificates(config: &Config) -> Result<Vec<Vec<u8>>, Error> {
+pub fn extra_root_certificates(
+    config: &Config,
+) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, Error> {
+    use rustls::pki_types::pem::PemObject;
+
     let Some(path) = &config.server.ca_certificate else {
         return Ok(Vec::new());
     };
@@ -21,7 +25,7 @@ pub fn extra_root_certificates(config: &Config) -> Result<Vec<Vec<u8>>, Error> {
     let pem = std::fs::read(path)
         .map_err(|e| Error::Connection(format!("reading {}: {e}", path.display())))?;
 
-    let certificates = rustls_pemfile::certs(&mut pem.as_slice())
+    let certificates = rustls::pki_types::CertificateDer::pem_slice_iter(&pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| Error::Connection(format!("parsing {}: {e}", path.display())))?;
 
@@ -32,7 +36,7 @@ pub fn extra_root_certificates(config: &Config) -> Result<Vec<Vec<u8>>, Error> {
         )));
     }
 
-    Ok(certificates.into_iter().map(|c| c.to_vec()).collect())
+    Ok(certificates)
 }
 
 /// The platform trust store and nothing else.
@@ -102,7 +106,7 @@ pub fn client_config(config: &Config) -> Result<Arc<rustls::ClientConfig>, Error
 
         for certificate in extra_root_certificates(config)? {
             roots
-                .add(certificate.into())
+                .add(certificate)
                 .map_err(|e| Error::Connection(format!("adding the configured CA: {e}")))?;
         }
 

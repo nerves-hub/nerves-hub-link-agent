@@ -201,10 +201,12 @@ impl Rauc {
         _client: &crate::http::Client,
         mut progress: impl FnMut(Stage, u8),
     ) -> Result<Installed, Error> {
+        // Checked before it becomes an argument to rauc.
         let url = update
             .firmware_url
             .as_deref()
-            .ok_or_else(|| Error::Download("update has no firmware url".into()))?;
+            .ok_or_else(|| Error::Download("update has no firmware url".into()))
+            .and_then(crate::http::firmware_url)?;
 
         let meta = update
             .firmware_meta
