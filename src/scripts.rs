@@ -475,7 +475,10 @@ async fn refuse_a_shared_base(base: &std::path::Path) -> Result<(), std::io::Err
 
     // lstat, not stat: a symbolic link at `base` belongs to whoever made it,
     // and they can point it elsewhere after its target has been checked.
-    let metadata = tokio::fs::symlink_metadata(base).await?;
+    // Rebuilt from its components first, because a trailing separator makes
+    // lstat follow a link at the end of the path.
+    let unslashed: std::path::PathBuf = base.components().collect();
+    let metadata = tokio::fs::symlink_metadata(&unslashed).await?;
 
     if metadata.file_type().is_symlink() {
         return shared("is a symbolic link, which can be pointed elsewhere".into());
@@ -788,6 +791,15 @@ mod tests {
         let error = tempdir(&link)
             .await
             .expect_err("a symlinked work_dir should be refused");
+
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+
+        // `work_dir = ".../link/"`, which lstat would follow as written.
+        let slashed = std::path::PathBuf::from(format!("{}/", link.display()));
+
+        let error = tempdir(&slashed)
+            .await
+            .expect_err("a symlinked work_dir should be refused with a trailing slash too");
 
         assert!(error.to_string().contains("symbolic link"), "{error}");
         assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
