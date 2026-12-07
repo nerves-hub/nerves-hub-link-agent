@@ -20,6 +20,12 @@ timeout_secs = 10
 max_output_bytes = 65536
 ```
 
+`work_dir` must be owned by the agent's user or by root, and if anyone else
+can write to it, it must have the sticky bit, as `/tmp` does. Otherwise every
+script is refused: whoever can rename entries in `work_dir` could swap a staged
+script for their own before the agent runs it. The directories above it need
+the same care, and the agent does not check them.
+
 ## How a script runs
 
 The text arrives over the device channel, is written to a file in `work_dir`,

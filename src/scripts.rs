@@ -416,7 +416,8 @@ async fn write_script(
 ///
 /// The directory is created with mode `0700` and must not already exist, so
 /// one made first by someone else under a shared `work_dir` is an error rather
-/// than reused, and it is never open to the umask.
+/// than reused, and it is never open to the umask. A `work_dir` that someone
+/// else could rename entries in is refused; see [`refuse_a_shared_base`].
 async fn tempdir(base: &std::path::Path) -> Result<std::path::PathBuf, std::io::Error> {
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -443,7 +444,57 @@ async fn tempdir(base: &std::path::Path) -> Result<std::path::PathBuf, std::io::
 
     builder.create(&directory).await?;
 
+    #[cfg(unix)]
+    if let Err(e) = refuse_a_shared_base(base, &directory).await {
+        let _ = tokio::fs::remove_dir(&directory).await;
+        return Err(e);
+    }
+
     Ok(directory)
+}
+
+/// Refuse a `work_dir` that anyone but the agent could rename entries in.
+///
+/// The staging directory is private, but its name in `work_dir` is not.
+/// Whoever can rename entries there can move the agent's directory aside and
+/// put one of their own at the same name, with their own `script` in it, and
+/// the agent runs that by path. So `work_dir` must be owned by the agent or by
+/// root, and if anyone else may write to it, it must have the sticky bit,
+/// which leaves renaming an entry to the entry's owner.
+#[cfg(unix)]
+async fn refuse_a_shared_base(
+    base: &std::path::Path,
+    ours: &std::path::Path,
+) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::MetadataExt;
+
+    let shared = |why: String| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{} {why}, so a staged script could be swapped for another before it runs",
+                base.display()
+            ),
+        ))
+    };
+
+    let metadata = tokio::fs::metadata(base).await?;
+
+    // Made a moment ago by the agent, so owned by whoever the agent runs as.
+    let agent = tokio::fs::metadata(ours).await?.uid();
+
+    if metadata.uid() != agent && metadata.uid() != 0 {
+        return shared(format!(
+            "is owned by uid {}, not by the agent or root",
+            metadata.uid()
+        ));
+    }
+
+    if metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0 {
+        return shared("can be written to by others and has no sticky bit".into());
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -685,6 +736,38 @@ mod tests {
 
         // Something already at the path is refused, not written through.
         assert!(write_script(&path, "echo", false).await.is_err());
+    }
+
+    /// Others who can write to `work_dir` could rename the staging directory
+    /// and put their own at its name, unless the sticky bit stops them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_work_dir_others_could_rename_in_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = tempfile::tempdir().unwrap();
+        let chmod = |mode| {
+            std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+
+        chmod(0o777);
+
+        let error = tempdir(base.path())
+            .await
+            .expect_err("a shared work_dir should be refused");
+
+        assert!(error.to_string().contains("no sticky bit"), "{error}");
+        assert_eq!(
+            std::fs::read_dir(base.path()).unwrap().count(),
+            0,
+            "the refused staging directory should not be left behind"
+        );
+
+        chmod(0o1777);
+
+        tempdir(base.path())
+            .await
+            .expect("a shared work_dir with the sticky bit, like /tmp, is fine");
     }
 
     /// Killing the shell alone leaves everything it started running, with
