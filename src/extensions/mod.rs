@@ -387,8 +387,31 @@ mod tests {
         assert_eq!(output.stdout, b"hello");
     }
 
+    /// Wait up to a second for `pid` to be gone, and fail naming `what` if it
+    /// is still running. A zombie counts as gone: it is dead, and only waiting
+    /// for whoever inherited it to reap it.
+    #[cfg(unix)]
+    pub(super) async fn assert_gone(pid: &str, what: &str) {
+        for _ in 0..50 {
+            // Nothing once it is gone; `Z` while it waits to be reaped.
+            let ps = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", pid])
+                .output()
+                .unwrap();
+            let stat = String::from_utf8_lossy(&ps.stdout);
+
+            if stat.trim().is_empty() || stat.trim().starts_with('Z') {
+                return;
+            }
+
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        panic!("the command's child {pid} outlived {what}");
+    }
+
     /// What hangs is rarely the shell. It is the thing the shell started.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[tokio::test]
     async fn giving_up_takes_the_whole_command_with_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -399,27 +422,8 @@ mod tests {
         let _ = run_command_within(&command, std::time::Duration::from_millis(300)).await;
 
         let pid = std::fs::read_to_string(&pidfile).unwrap();
-        let stat = std::path::PathBuf::from(format!("/proc/{}/stat", pid.trim()));
 
-        for _ in 0..50 {
-            let gone = match std::fs::read_to_string(&stat) {
-                Err(_) => true,
-                Ok(stat) => stat
-                    .rsplit(')')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .starts_with('Z'),
-            };
-
-            if gone {
-                return;
-            }
-
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-
-        panic!("the command's child {} outlived it", pid.trim());
+        assert_gone(pid.trim(), "the command").await;
     }
 
     fn config(health: bool, shell: bool) -> Config {

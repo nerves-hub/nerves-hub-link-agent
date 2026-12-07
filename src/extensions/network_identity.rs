@@ -43,13 +43,9 @@ impl NetworkIdentity {
     /// Tailscale identity because `wg` is not installed — and on a device where
     /// nothing resolves, an empty list is still a true answer.
     ///
-    /// The sources are resolved at once, not in turn. Each command has its own
-    /// time limit, and the session loop waits on this: one after another, four
-    /// commands waiting on a daemon that is down would hold it for four limits.
-    ///
-    /// They are awaited here rather than spawned, so a caller that goes away
-    /// takes them with it, and their commands are killed then, not at their
-    /// own limit.
+    /// The sources are resolved concurrently, so a report takes at most one
+    /// command time limit however many there are. Dropping the future kills
+    /// any commands still running rather than leaving them to their limit.
     pub async fn report(&self) -> Value {
         // In the order they were configured.
         let resolved = futures_util::future::join_all(
@@ -179,24 +175,8 @@ mod tests {
         );
 
         let pid = std::fs::read_to_string(&pidfile).unwrap();
-        let pid = pid.trim();
 
-        for _ in 0..50 {
-            // Empty once it is gone; `Z` while it waits to be reaped.
-            let ps = std::process::Command::new("ps")
-                .args(["-o", "stat=", "-p", pid])
-                .output()
-                .unwrap();
-            let stat = String::from_utf8_lossy(&ps.stdout);
-
-            if stat.trim().is_empty() || stat.trim().starts_with('Z') {
-                return;
-            }
-
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-
-        panic!("the command's child {pid} outlived the report");
+        crate::extensions::tests::assert_gone(pid.trim(), "the report").await;
     }
 
     /// One limit for the report, however many sources it has.
