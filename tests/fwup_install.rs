@@ -179,10 +179,46 @@ async fn a_large_archive_that_fails_its_checksum_is_written_but_not_activated() 
         "unhelpful error: {error}"
     );
 
-    // Written, so the hold-back is what was tested and not the case above
-    // again, where fwup was given nothing. And not activated.
+    // Slot B holding v2 shows fwup was fed past the hold-back, unlike the
+    // small archive above.
     assert_eq!(slot_contents(&disk, ROOTFS_B_LBA), "rootfs version 2");
     assert_eq!(live_slot(&disk), ROOTFS_A_LBA);
+}
+
+/// The limit of the hold-back, pinned down. A zip comment as long as the format
+/// allows puts the central directory outside the held-back tail, so fwup
+/// finishes, `on-finish` included, before the digest is known. The signature
+/// still holds: this archive is signed with the fleet's key. What the agent
+/// owes the operator is the truth, that the new slot may now be the one the
+/// device boots next, and not a claim that the tail was withheld.
+#[tokio::test]
+#[ignore = "needs fwup; run in the container"]
+async fn a_padded_archive_that_fails_its_checksum_is_reported_as_possibly_active() {
+    let work = scratch("checksum-padded");
+
+    let keys = keys(&work, "fleet");
+    let v1 = build_archive(&work, &keys, "1", "0.1.0");
+    let v2 = pad_with_comment(&build_archive(&work, &keys, "2", "0.2.0"));
+
+    let disk = work.join("disk.img");
+    factory_write(&disk, &v1);
+
+    let (url, _server) = serve(&v2).await;
+    let mut fwup = tool(&disk, Some(&keys.public));
+
+    let mut payload = update(&url, &std::fs::read(&v2).unwrap());
+    payload.checksum = Some("0".repeat(64));
+
+    let error = fwup
+        .install_async(&payload, &Client::with_native_roots().unwrap(), |_, _| {})
+        .await
+        .expect_err("a wrong checksum should not be reported as success");
+
+    assert!(
+        error.to_string().contains("before the checksum was known"),
+        "the error should not claim the tail was withheld: {error}"
+    );
+    assert_eq!(live_slot(&disk), ROOTFS_B_LBA, "fwup finished, as expected");
 }
 
 #[tokio::test]
@@ -408,6 +444,30 @@ fn build_incompressible_archive(work: &Path, keys: &Keys, marker: &str, version:
     std::fs::write(&rootfs, contents).unwrap();
 
     package(work, keys, &rootfs, marker, version)
+}
+
+/// The same archive with the longest zip comment the format allows, written
+/// beside it. The comment is not covered by the signature, so this needs no
+/// key: anyone serving a signed archive can do it.
+fn pad_with_comment(archive: &Path) -> PathBuf {
+    let mut bytes = std::fs::read(archive).unwrap();
+
+    // The end of central directory record is the last 22 bytes of an archive
+    // with no comment, and its last field is the comment's length.
+    let end = bytes.len() - 22;
+    assert_eq!(
+        &bytes[end..end + 4],
+        b"PK\x05\x06",
+        "no end record where expected"
+    );
+
+    bytes[end + 20..end + 22].copy_from_slice(&u16::MAX.to_le_bytes());
+    bytes.extend(std::iter::repeat_n(b' ', usize::from(u16::MAX)));
+
+    let padded = archive.with_extension("padded.fw");
+    std::fs::write(&padded, bytes).unwrap();
+
+    padded
 }
 
 fn factory_write(disk: &Path, archive: &Path) {

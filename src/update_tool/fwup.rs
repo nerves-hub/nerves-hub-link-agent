@@ -25,7 +25,7 @@
 //! not what this device will accept", which are different problems with
 //! different fixes.
 //!
-//! So it should come before the new slot is made active, which streaming
+//! The check has to come before the new slot is made active, which streaming
 //! makes awkward: the digest is not known until the last byte, and fwup has the
 //! archive by then. The agent holds back the end of the archive, see
 //! [`HELD_BACK`], and releases it only when the digest matches.
@@ -293,6 +293,15 @@ impl Fwup {
             // answer nobody needs.
             match tokio::time::timeout(TRANSFER_GRACE, &mut feeder).await {
                 Ok(Ok(Err(e @ Error::Download(_)))) => return Err(e),
+                // The checksum did not match and the tail was kept back, which
+                // is why fwup failed: the reason, and the one that is safe.
+                Ok(Ok(Ok(transferred))) if transferred.withheld => {
+                    return Err(mismatch(
+                        update.checksum.as_deref().unwrap_or_default(),
+                        &transferred.digest,
+                        "the end of the archive was withheld, so fwup did not finish the update",
+                    ));
+                }
                 Ok(_) => {}
                 Err(_) => feeder.abort(),
             }
@@ -325,16 +334,21 @@ impl Fwup {
             message: format!("the transfer task failed: {e}"),
         })??;
 
-        // Checked a second time. `feed` withholds the end of an archive whose
-        // checksum is wrong, so fwup should not have succeeded with one, but
-        // an archive can be laid out so that it does. Either way the install
-        // is reported as failed and the agent does not reboot into it.
+        // fwup finished the task, `on-finish` included, so a checksum that
+        // does not match here was not known in time: the archive was laid out
+        // so that fwup reached its central directory before the held-back tail,
+        // or fwup closed its stdin early. Either way the new slot may already
+        // be the one the device boots next, and the error says so rather than
+        // claiming the tail was withheld. The install is reported as failed and
+        // the agent does not reboot into it.
         if let Some(expected) = update.checksum.as_deref() {
             if !expected.eq_ignore_ascii_case(&transferred.digest) {
-                return Err(Error::Download(format!(
-                    "fwup accepted the archive but its checksum was {}, not {expected}",
-                    transferred.digest
-                )));
+                return Err(mismatch(
+                    expected,
+                    &transferred.digest,
+                    "fwup finished the update before the checksum was known, so the new \
+                     slot may be the one the device boots next",
+                ));
             }
         }
 
@@ -391,12 +405,21 @@ impl Fwup {
 struct Transferred {
     bytes: u64,
     digest: String,
+    /// The checksum did not match and the held-back tail was not sent.
+    withheld: bool,
+}
+
+/// A checksum that did not match, and what that meant for the device.
+fn mismatch(expected: &str, digest: &str, consequence: &str) -> Error {
+    Error::Download(format!(
+        "checksum mismatch: expected {expected}, got {digest}; {consequence}"
+    ))
 }
 
 /// How much of the archive's end is kept from fwup until the checksum is known.
 ///
 /// fwup runs a task's `on-finish`, the step that makes the new slot the one to
-/// boot, when it reaches the zip's central directory. In an archive fwup made
+/// boot, when it reaches the zip's central directory. In an archive fwup made,
 /// that is the last thing in the file and about a hundred bytes per entry, so
 /// this covers several hundred entries. 22 bytes, the end record alone, was
 /// measured not to be enough.
@@ -469,13 +492,15 @@ async fn feed(
             if !expected.eq_ignore_ascii_case(&digest) {
                 // Dropping stdin here ends the archive early. For an archive
                 // whose central directory was still being held, fwup fails
-                // on the truncation without reaching `on-finish`.
+                // on the truncation without reaching `on-finish`. Whether it
+                // did is for the caller to say, from how fwup exited.
                 drop(stdin);
 
-                return Err(Error::Download(format!(
-                    "checksum mismatch: expected {expected}, got {digest}; \
-                     the end of the archive was withheld from fwup"
-                )));
+                return Ok(Transferred {
+                    bytes,
+                    digest,
+                    withheld: true,
+                });
             }
         }
 
@@ -491,7 +516,11 @@ async fn feed(
     let _ = stdin.shutdown().await;
     drop(stdin);
 
-    Ok(Transferred { bytes, digest })
+    Ok(Transferred {
+        bytes,
+        digest,
+        withheld: false,
+    })
 }
 
 async fn collect(stderr: tokio::process::ChildStderr) -> String {
