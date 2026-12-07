@@ -50,8 +50,9 @@ name = "fwup"
 device = "/dev/mmcblk0"
 task = "upgrade"
 binary = "/usr/bin/fwup"
-# The archive NervesHub stores was verified at upload. That says nothing about
-# the bytes that reached this device, so set this.
+# Required. The archive NervesHub stores was verified at upload, which says
+# nothing about the bytes that reached this device. Without a key the agent
+# starts and connects, but refuses every update.
 public_key = "..."
 extra_args = []
 # Run on `mark_valid` to tell the bootloader this boot was good. Required for

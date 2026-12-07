@@ -30,9 +30,10 @@ device = "/dev/vda"
 task = "upgrade"
 binary = "/usr/local/bin/fwup"
 # The archive NervesHub stored was verified at upload, which says nothing about
-# the bytes that reached this device, so a real device sets this to the public
-# half of the key its firmware is signed with. Left out here because the value
-# is per-fleet: put it in agent-fwup.local.toml alongside the shared secret.
+# the bytes that reached this device, so the agent refuses every update until
+# this is set to the public half of the key the firmware is signed with. Left
+# out here because the value is per-fleet: put it in agent-fwup.local.toml
+# alongside the shared secret.
 # public_key = "..."
 # The rig writes to a whole disk, which the agent refuses by default. See
 # `guard_target`: pointing fwup at a block device is how a misconfigured agent
