@@ -343,7 +343,7 @@ pub struct Server {
 /// Untagged so the file reads as `certificate = ...` or `product_key = ...`
 /// rather than making an operator write a discriminator that the presence of
 /// the fields already implies.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Identity {
     /// mTLS. The device identifier comes from the certificate's CN, so it is
@@ -362,6 +362,34 @@ pub enum Identity {
         product_secret: String,
         identifier: Identifier,
     },
+}
+
+/// Written out so that the secret is not. `Config` is `Debug`, and one `{:?}`
+/// in a log line would otherwise put the fleet's shared secret in the journal
+/// -- which the logging extension then ships to NervesHub.
+impl std::fmt::Debug for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Identity::Certificate {
+                certificate,
+                private_key,
+            } => f
+                .debug_struct("Certificate")
+                .field("certificate", certificate)
+                .field("private_key", private_key)
+                .finish(),
+            Identity::SharedSecret {
+                product_key,
+                product_secret: _,
+                identifier,
+            } => f
+                .debug_struct("SharedSecret")
+                .field("product_key", product_key)
+                .field("product_secret", &"[redacted]")
+                .field("identifier", identifier)
+                .finish(),
+        }
+    }
 }
 
 /// Where the device identifier comes from.
@@ -461,10 +489,12 @@ pub struct FwupConfig {
     pub binary: PathBuf,
     /// Public key fwup verifies the archive against.
     ///
-    /// Optional, and it should not be. NervesHub verifies the signature at
+    /// Required to install anything. NervesHub verifies the signature at
     /// upload, but that is a statement about the archive it stored, not about
-    /// the bytes that reached this device. Left optional only because a bench
-    /// setup often has no keys yet.
+    /// the bytes that reached this device. Without a key every update is
+    /// refused before it is downloaded. It is optional in the file only so
+    /// that an agent without one still starts and connects, and can be reached
+    /// to have it set.
     #[serde(default)]
     pub public_key: Option<String>,
     #[serde(default)]
@@ -960,6 +990,16 @@ mod tests {
             error.to_string().contains("confirm_command"),
             "the error should name the missing setting, got: {error}"
         );
+    }
+
+    #[test]
+    fn the_shared_secret_is_not_in_debug_output() {
+        let config = Config::from_toml(MINIMAL).expect("should parse");
+        let printed = format!("{config:?}");
+
+        assert!(printed.contains("product_key"), "{printed}");
+        assert!(!printed.contains("\"s\""), "{printed}");
+        assert!(printed.contains("[redacted]"), "{printed}");
     }
 
     const MINIMAL: &str = r#"
