@@ -3,6 +3,7 @@
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
@@ -10,6 +11,12 @@ use crate::config::{Config, Identity};
 use crate::error::Error;
 use crate::message::{Message, SERIALIZER_VSN};
 use crate::shared_secret::SharedSecret;
+
+/// The largest message accepted from the server.
+const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+
+/// How long opening the socket may take, from name lookup to upgrade.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -71,10 +78,37 @@ impl Transport {
 
         let connector = tls_connector(config)?;
 
-        let (socket, response) =
-            tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
-                .await
-                .map_err(|e| Error::Connection(e.to_string()))?;
+        // Nothing NervesHub sends is large: an update is a URL and some
+        // metadata, a support script is a page of shell. tungstenite defaults
+        // to 64 MiB a message, buffered whole, which lets a server or anything
+        // impersonating one exhaust a small device's memory.
+        let limits = WebSocketConfig {
+            max_message_size: Some(MAX_MESSAGE_BYTES),
+            max_frame_size: Some(MAX_MESSAGE_BYTES),
+            ..Default::default()
+        };
+
+        // Name lookup, TCP, TLS and the upgrade, under one deadline. None of
+        // them has one of its own, and a server that accepts the connection
+        // and then says nothing would otherwise hold the agent here for good:
+        // connected to nothing, and not retrying either.
+        let (socket, response) = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async_tls_with_config(
+                request,
+                Some(limits),
+                false,
+                connector,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            Error::Connection(format!(
+                "no websocket to {} within {CONNECT_TIMEOUT:?}",
+                config.server.host
+            ))
+        })?
+        .map_err(|e| Error::Connection(e.to_string()))?;
 
         log::debug!("websocket handshake returned {}", response.status());
 
@@ -103,9 +137,12 @@ impl Transport {
                 Some(Ok(WsMessage::Text(raw))) => {
                     log::trace!("<- {raw}");
 
-                    return Message::decode(&raw)
-                        .map(Some)
-                        .map_err(|e| Error::Connection(format!("decoding {raw}: {e}")));
+                    // The frame itself is not in the error. It ends up in the
+                    // log at `warn`, and a frame can carry a presigned
+                    // firmware URL or a support script.
+                    return Message::decode(&raw).map(Some).map_err(|e| {
+                        Error::Connection(format!("decoding a {} byte frame: {e}", raw.len()))
+                    });
                 }
 
                 Some(Ok(_)) => continue,
@@ -114,34 +151,6 @@ impl Transport {
             }
         }
     }
-}
-
-/// The PEM certificates in `ca_certificate`, if one is configured.
-///
-/// Shared with the HTTP client that downloads firmware. The socket and the
-/// download are two different connections to the same deployment, and trusting
-/// one without the other is not a safer device, only one that fails later and
-/// less obviously.
-pub fn extra_root_certificates(config: &Config) -> Result<Vec<Vec<u8>>, Error> {
-    let Some(path) = &config.server.ca_certificate else {
-        return Ok(Vec::new());
-    };
-
-    let pem = std::fs::read(path)
-        .map_err(|e| Error::Connection(format!("reading {}: {e}", path.display())))?;
-
-    let certificates = rustls_pemfile::certs(&mut pem.as_slice())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| Error::Connection(format!("parsing {}: {e}", path.display())))?;
-
-    if certificates.is_empty() {
-        return Err(Error::Connection(format!(
-            "{} contains no certificates",
-            path.display()
-        )));
-    }
-
-    Ok(certificates.into_iter().map(|c| c.to_vec()).collect())
 }
 
 fn tls_connector(config: &Config) -> Result<Option<Connector>, Error> {

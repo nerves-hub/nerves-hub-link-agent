@@ -353,6 +353,12 @@ impl Agent {
                 }
             }
 
+            // The shell belonged to that session, and the next one may not
+            // attach the extension. Dropping it kills it.
+            if self.shell.take().is_some() {
+                log::warn!("local_shell: the session ended; closing its shell");
+            }
+
             self.set_connection(ConnectionState::Disconnected).await;
 
             let backoff = self

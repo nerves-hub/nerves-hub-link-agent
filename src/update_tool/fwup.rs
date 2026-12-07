@@ -182,7 +182,8 @@ impl Fwup {
         let url = update
             .firmware_url
             .as_deref()
-            .ok_or_else(|| Error::Download("update has no firmware url".into()))?;
+            .ok_or_else(|| Error::Download("update has no firmware url".into()))
+            .and_then(crate::http::firmware_url)?;
 
         let meta = update
             .firmware_meta
@@ -193,7 +194,8 @@ impl Fwup {
 
         if !response.is_success() {
             return Err(Error::Download(format!(
-                "{url} returned {}",
+                "{} returned {}",
+                crate::http::redact(url),
                 response.status()
             )));
         }
