@@ -693,17 +693,12 @@ mod tests {
         let config = config();
         let script = format!("sleep 300 & echo $! > {}; wait", pidfile.display());
 
-        let running = run(&config, "r1".into(), &script, &[]);
-        let given_up = tokio::time::timeout(std::time::Duration::from_millis(500), running).await;
+        let mut running = Box::pin(run(&config, "r1".into(), &script, &[]));
+        let pid = crate::process_group::pid_while_running(running.as_mut(), &pidfile).await;
 
-        assert!(
-            given_up.is_err(),
-            "the script should still have been running"
-        );
+        drop(running);
 
-        let pid = std::fs::read_to_string(&pidfile).unwrap();
-
-        crate::process_group::assert_gone(pid.trim(), "the script").await;
+        crate::process_group::assert_gone(&pid, "the script").await;
     }
 
     /// Collecting all output before cutting it would let a script grow the
@@ -719,10 +714,9 @@ mod tests {
         assert_eq!(text.len(), 1025);
     }
 
-    /// A process that leaves the script's group is out of reach of the
-    /// timeout's signal, and it still holds the script's pipes. The agent must
-    /// stop reading them.
-    #[cfg(target_os = "linux")]
+    /// A dropped `Captured` stops its reader, so a stream that never closes (a
+    /// process outside the script's group holding the pipe) is not read
+    /// forever.
     #[tokio::test]
     async fn a_reader_does_not_outlive_its_script() {
         let captured = Captured::read(Some(tokio::io::repeat(b'x')), 16);
@@ -738,7 +732,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
 
-        panic!("the reader was still running after its stream was dropped");
+        panic!("the reader was still running after its `Captured` was dropped");
     }
 
     /// A script that hands its stdout to something long-lived has still

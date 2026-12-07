@@ -64,5 +64,31 @@ pub(crate) async fn assert_gone(pid: &str, what: &str) {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 
-    panic!("the command's child {pid} outlived {what}");
+    panic!("child {pid} outlived {what}");
+}
+
+/// Drive `running` until `pidfile` holds a whole pid, and return the pid with
+/// `running` still unfinished, for the caller to give up on.
+///
+/// Waits on the file rather than a fixed time, since a shell on a busy machine
+/// can take seconds to start. Fails if `running` finishes first.
+#[cfg(all(test, unix))]
+pub(crate) async fn pid_while_running<F: std::future::Future>(
+    mut running: std::pin::Pin<&mut F>,
+    pidfile: &std::path::Path,
+) -> String {
+    loop {
+        // `echo $! > pid` writes the pid and its newline at once, but the file
+        // exists, empty, a moment before that.
+        if let Ok(pid) = std::fs::read_to_string(pidfile) {
+            if pid.ends_with('\n') {
+                return pid.trim().to_string();
+            }
+        }
+
+        tokio::select! {
+            _ = running.as_mut() => panic!("finished before {} was written", pidfile.display()),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+        }
+    }
 }
