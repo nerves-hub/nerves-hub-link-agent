@@ -62,7 +62,7 @@ pub struct Ipc {
 impl Ipc {
     /// Bind the socket and start accepting.
     ///
-    /// A stale socket file from a killed agent is removed first: refusing to
+    /// A stale socket file from a killed agent is replaced: refusing to
     /// start until someone deletes a file is a bad trade for a device in the
     /// field, and the socket is not a lock.
     ///
@@ -500,7 +500,8 @@ impl Drop for Staging {
 
 /// The gid for `ipc.group`: a group name, or a number.
 fn gid_of(group: &str) -> Result<u32, Error> {
-    if let Ok(gid) = group.parse::<u32>() {
+    // u32::MAX is (gid_t)-1, which chown takes as "leave the group alone".
+    if let Some(gid) = group.parse::<u32>().ok().filter(|gid| *gid != u32::MAX) {
         return Ok(gid);
     }
 
@@ -536,8 +537,7 @@ fn gid_of(group: &str) -> Result<u32, Error> {
                 buffer.resize(buffer.len() * 4, 0);
             }
             (0, None) => return Err(unknown()),
-            // The lookup itself failed, which is not the same as the group
-            // not being there and should not send anyone looking for it.
+            // The lookup failed; the group may well exist.
             (status, _) => {
                 return Err(Error::Ipc(format!(
                     "looking up ipc.group {group:?}: {}",
@@ -572,7 +572,8 @@ mod bind_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("agent.sock");
 
-        let gid = std::fs::metadata(dir.path()).unwrap().gid();
+        // SAFETY: getegid has no preconditions and cannot fail.
+        let gid = unsafe { libc::getegid() };
 
         let _bound = Ipc::bind(&path, 0o660, Some(&gid.to_string()), shared())
             .await
@@ -635,6 +636,8 @@ mod bind_tests {
 
         assert_eq!(gid_of(&zero).unwrap(), 0);
         assert_eq!(gid_of("1234").unwrap(), 1234);
+        // Which chown would take as "leave the group alone", not as a group.
+        assert!(gid_of(&u32::MAX.to_string()).is_err());
         assert!(gid_of("no-such-group-here").is_err());
     }
 }
