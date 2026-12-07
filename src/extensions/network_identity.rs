@@ -42,13 +42,25 @@ impl NetworkIdentity {
     /// report. A device running Tailscale but not WireGuard should not lose its
     /// Tailscale identity because `wg` is not installed — and on a device where
     /// nothing resolves, an empty list is still a true answer.
+    ///
+    /// The sources are resolved concurrently, so a report takes at most one
+    /// command time limit however many there are. Dropping the future kills
+    /// any commands still running rather than leaving them to their limit.
     pub async fn report(&self) -> Value {
+        // In the order they were configured.
+        let resolved = futures_util::future::join_all(
+            self.sources
+                .iter()
+                .map(|source| async move { (source, resolve(source).await) }),
+        )
+        .await;
+
         let mut identities = Vec::new();
 
-        for source in &self.sources {
-            match resolve(source).await {
+        for (source, resolved) in resolved {
+            match resolved {
                 Ok(identity) => identities.push(identity),
-                Err(e) => log::warn!("network_identity: {} — {e}", source.service),
+                Err(e) => log::warn!("network_identity: {}: {e}", source.service),
             }
         }
 
@@ -110,12 +122,7 @@ async fn resolve(source: &IdentitySource) -> Result<Value, String> {
 }
 
 async fn run(command: &str) -> Result<String, String> {
-    let output = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .output()
-        .await
-        .map_err(|e| format!("running {command:?}: {e}"))?;
+    let output = super::run_command(command).await?;
 
     if !output.status.success() {
         return Err(format!(
@@ -142,6 +149,60 @@ mod tests {
             instance: None,
             details: BTreeMap::new(),
         }
+    }
+
+    /// A report the session gives up on takes its commands with it, rather
+    /// than leaving them to run out their own limit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_report_given_up_on_kills_its_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+
+        let identity = NetworkIdentity {
+            sources: vec![IdentitySource {
+                command: Some(format!("sleep 600 & echo $! > {}; wait", pidfile.display())),
+                ..source("wireguard")
+            }],
+        };
+
+        let mut report = Box::pin(identity.report());
+        let pid = crate::process_group::pid_while_running(report.as_mut(), &pidfile).await;
+
+        drop(report);
+
+        crate::process_group::assert_gone(&pid, "the report").await;
+    }
+
+    /// One limit for the report, however many sources it has.
+    #[tokio::test]
+    async fn sources_are_resolved_at_once() {
+        let sources = (0..4)
+            .map(|n| IdentitySource {
+                command: Some(format!("sleep 0.5; echo key-{n}")),
+                ..source("wireguard")
+            })
+            .collect();
+
+        let identity = NetworkIdentity { sources };
+        let started = std::time::Instant::now();
+
+        let report = identity.report().await;
+
+        let reported: Vec<_> = report["identities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|identity| identity["identifier"].as_str().unwrap().to_string())
+            .collect();
+
+        // All of them, in the order configured, in about the time of one.
+        assert_eq!(reported, ["key-0", "key-1", "key-2", "key-3"]);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1500),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

@@ -29,6 +29,9 @@
 //! has its own, shorter, deadline, and kills the whole process group — not just
 //! the child, which would leave anything the script backgrounded still running.
 //!
+//! Output is bounded while it is read: `max_output_bytes` of each stream is
+//! kept and the rest discarded as it arrives.
+//!
 //! # What this is
 //!
 //! Arbitrary shell, as whatever the agent runs as, chosen by whoever NervesHub
@@ -140,10 +143,6 @@ async fn execute(
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        // Merged into stdout rather than kept apart. A support script's
-        // diagnostics are usually on stderr and its answer on stdout, and an
-        // operator reading the result wants them interleaved in the order they
-        // happened, not concatenated.
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
@@ -156,7 +155,7 @@ async fn execute(
     #[cfg(unix)]
     command.process_group(0);
 
-    let child = match retry_while_busy(|| command.spawn()).await {
+    let mut child = match retry_while_busy(|| command.spawn()).await {
         Ok(child) => child,
         Err(e) => {
             return Outcome::failed(
@@ -166,19 +165,33 @@ async fn execute(
         }
     };
 
+    // Killed on every path where the script does not finish by itself: the
+    // timeout below, and a caller that goes away mid-script, which
+    // `kill_on_drop` would answer by signalling the interpreter alone.
+    let mut group = crate::process_group::Group::of(&child);
+
+    // Read as it is written, and only as much as will be sent. Collecting
+    // everything first would let `yes` grow the agent until the device ran out
+    // of memory before the timeout fired.
+    let stdout = Captured::read(child.stdout.take(), config.max_output_bytes);
+    let stderr = Captured::read(child.stderr.take(), config.max_output_bytes);
+
     let deadline = std::time::Duration::from_secs(config.timeout_secs);
 
-    let finished = tokio::time::timeout(deadline, child.wait_with_output()).await;
+    match tokio::time::timeout(deadline, child.wait()).await {
+        Ok(Ok(status)) => {
+            // It finished by itself. What it left running in the background
+            // is its own business, and the id is no longer the script's.
+            group.reaped();
 
-    match finished {
-        Ok(Ok(output)) => {
-            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-            text.push_str(&String::from_utf8_lossy(&output.stderr));
+            // Together, so a process holding both pipes costs one grace
+            // period and not two.
+            let (mut text, errors) = tokio::join!(stdout.settle(), stderr.settle());
+            text.push_str(&errors);
 
             let truncated = truncate(text, config.max_output_bytes);
-            let code = output.status.code();
 
-            match code {
+            match status.code() {
                 Some(0) => Outcome {
                     reference: reference.to_string(),
                     output: truncated,
@@ -204,15 +217,98 @@ async fn execute(
 
         Ok(Err(e)) => Outcome::failed(reference.to_string(), format!("script failed: {e}")),
 
-        // kill_on_drop plus the process group means dropping the child here
-        // takes the whole group with it.
-        Err(_) => Outcome::failed(
-            reference.to_string(),
-            format!(
-                "script did not finish within {}s and was killed",
-                config.timeout_secs
-            ),
-        ),
+        Err(_) => {
+            // The group, not the child, so that a pipeline, a `sleep` or a job
+            // it put in the background does not carry on with nothing
+            // watching it.
+            group.kill();
+            // The child itself, by the means every platform has. On unix the
+            // group signal has already reached it.
+            let _ = child.start_kill();
+            // Briefly. A process in uninterruptible sleep, on a hung device or
+            // flash, does not die until it leaves it, and the answer cannot
+            // wait on that. `kill_on_drop` hands the child to tokio to reap.
+            let _ = tokio::time::timeout(OUTPUT_GRACE, child.wait()).await;
+
+            Outcome::failed(
+                reference.to_string(),
+                format!(
+                    "script did not finish within {}s and was killed",
+                    config.timeout_secs
+                ),
+            )
+        }
+    }
+}
+
+/// How long a finished script's output is waited for.
+///
+/// A pipe stays open for as long as anything holds its other end, and a script
+/// that backgrounds a process hands it one. Without a limit the result of a
+/// script that exited at once would wait on a daemon it started.
+const OUTPUT_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// One of a script's output streams, read as it is written and kept only up to
+/// a limit. What is past the limit is read and dropped, so a script that says
+/// more than will be sent is not left blocked on a full pipe.
+struct Captured {
+    kept: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+/// The reader stops when its `Captured` goes, on every path. A dropped
+/// `JoinHandle` detaches its task, and a process that left the script's group
+/// and kept the pipe (`setsid`, a daemon that forked twice) would otherwise
+/// keep a reader alive, reading and discarding, for as long as it ran.
+impl Drop for Captured {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+impl Captured {
+    fn read<R>(stream: Option<R>, limit: usize) -> Self
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    {
+        use tokio::io::AsyncReadExt;
+
+        let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shared = std::sync::Arc::clone(&kept);
+
+        // One byte over, so `truncate` can tell output that was cut from
+        // output that happened to end exactly at the limit.
+        let limit = limit.saturating_add(1);
+
+        let reader = tokio::spawn(async move {
+            let Some(mut stream) = stream else { return };
+            let mut buffer = [0u8; 8192];
+
+            while let Ok(read) = stream.read(&mut buffer).await {
+                if read == 0 {
+                    break;
+                }
+
+                let Ok(mut kept) = shared.lock() else { break };
+                let room = limit.saturating_sub(kept.len()).min(read);
+                kept.extend_from_slice(&buffer[..room]);
+            }
+        });
+
+        Self { kept, reader }
+    }
+
+    /// What was read, once the stream closes or the grace runs out.
+    async fn settle(mut self) -> String {
+        let _ = tokio::time::timeout(OUTPUT_GRACE, &mut self.reader).await;
+
+        let kept = self
+            .kept
+            .lock()
+            .map(|kept| kept.clone())
+            .unwrap_or_default();
+
+        String::from_utf8_lossy(&kept).into_owned()
     }
 }
 
@@ -286,19 +382,24 @@ async fn write_script(
     text: &str,
     executable: bool,
 ) -> Result<(), std::io::Error> {
-    let mut file = tokio::fs::File::create(path).await?;
+    let mut options = tokio::fs::OpenOptions::new();
+
+    // `create_new`, so a file or a symlink already at this path is an error
+    // rather than something to write through.
+    options.write(true).create_new(true);
+
+    // The owner alone, from the moment it exists. A script is as likely as
+    // anything on the device to have a credential pasted into it.
+    #[cfg(unix)]
+    options.mode(if executable { 0o700 } else { 0o600 });
+
+    #[cfg(not(unix))]
+    let _ = executable;
+
+    let mut file = options.open(path).await?;
     file.write_all(text.as_bytes()).await?;
     file.flush().await?;
     drop(file);
-
-    if executable {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).await?;
-        }
-    }
 
     Ok(())
 }
@@ -308,12 +409,15 @@ async fn write_script(
 /// Two scripts can be in flight at once and must not share a path. The clock
 /// alone is not enough for that: `SystemTime::now()` is not guaranteed to
 /// advance between two calls, and on a fast machine two scripts starting
-/// together get the same reading and then the same directory — where the second
-/// one's `create_dir_all` succeeds on the first one's directory and they
-/// overwrite each other's `script` file.
+/// together get the same reading and then the same directory.
 ///
 /// So the name carries a counter as well, which cannot repeat within a process,
 /// alongside the pid and clock which separate one process from another.
+///
+/// The directory is created with mode `0700` and must not already exist, so
+/// one made first by someone else under a shared `work_dir` is an error rather
+/// than reused, and it is never open to the umask. A `work_dir` that someone
+/// else could rename entries in is refused; see [`refuse_a_shared_base`].
 async fn tempdir(base: &std::path::Path) -> Result<std::path::PathBuf, std::io::Error> {
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -331,16 +435,73 @@ async fn tempdir(base: &std::path::Path) -> Result<std::path::PathBuf, std::io::
 
     let directory = base.join(unique);
 
-    tokio::fs::create_dir_all(&directory).await?;
+    tokio::fs::create_dir_all(base).await?;
 
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
+    refuse_a_shared_base(base).await?;
 
-        tokio::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).await?;
-    }
+    let mut builder = tokio::fs::DirBuilder::new();
+
+    #[cfg(unix)]
+    builder.mode(0o700);
+
+    builder.create(&directory).await?;
 
     Ok(directory)
+}
+
+/// Refuse a `work_dir` that anyone but the agent could rename entries in.
+///
+/// The staging directory is private, but its name in `work_dir` is not.
+/// Whoever can rename entries there can move the agent's directory aside and
+/// put one of their own at the same name, with their own `script` in it, and
+/// the agent runs that by path. So `work_dir` must be owned by the agent or by
+/// root, and if anyone else may write to it, it must have the sticky bit,
+/// which leaves renaming an entry to the entry's owner. It must not be a
+/// symbolic link either, since a link's target can change after it is checked.
+#[cfg(unix)]
+async fn refuse_a_shared_base(base: &std::path::Path) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::MetadataExt;
+
+    let shared = |why: String| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{} {why}, so a staged script could be swapped for another before it runs",
+                base.display()
+            ),
+        ))
+    };
+
+    // lstat, not stat: a symbolic link at `base` belongs to whoever made it,
+    // and they can point it elsewhere after its target has been checked.
+    // Rebuilt from its components first, because a trailing separator makes
+    // lstat follow a link at the end of the path.
+    let unslashed: std::path::PathBuf = base.components().collect();
+    let metadata = tokio::fs::symlink_metadata(&unslashed).await?;
+
+    if metadata.file_type().is_symlink() {
+        return shared("is a symbolic link, which can be pointed elsewhere".into());
+    }
+
+    // The uid the agent runs as, and not read back from anything under
+    // `base`, which whoever owns `base` could have swapped in the meantime.
+    //
+    // SAFETY: geteuid takes nothing, touches no memory and cannot fail.
+    let agent = unsafe { libc::geteuid() };
+
+    if metadata.uid() != agent && metadata.uid() != 0 {
+        return shared(format!(
+            "is owned by uid {}, not by the agent or root",
+            metadata.uid()
+        ));
+    }
+
+    if metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0 {
+        return shared("can be written to by others and has no sticky bit".into());
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -562,6 +723,181 @@ mod tests {
 
         assert_eq!(outcome.result, "error");
         assert!(outcome.output.contains("did not finish"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_script_is_private_to_the_agent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = tempfile::tempdir().unwrap();
+        let directory = tempdir(base.path()).await.unwrap();
+        let path = directory.join("script");
+
+        write_script(&path, "echo", false).await.unwrap();
+
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        assert_eq!(mode(&directory), 0o700);
+        assert_eq!(mode(&path), 0o600);
+
+        // Something already at the path is refused, not written through.
+        assert!(write_script(&path, "echo", false).await.is_err());
+    }
+
+    /// Others who can write to `work_dir` could rename the staging directory
+    /// and put their own at its name, unless the sticky bit stops them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_work_dir_others_could_rename_in_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = tempfile::tempdir().unwrap();
+        let chmod = |mode| {
+            std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+
+        chmod(0o777);
+
+        let error = tempdir(base.path())
+            .await
+            .expect_err("a shared work_dir should be refused");
+
+        assert!(error.to_string().contains("no sticky bit"), "{error}");
+        assert_eq!(
+            std::fs::read_dir(base.path()).unwrap().count(),
+            0,
+            "nothing should be staged in a refused work_dir"
+        );
+
+        chmod(0o1777);
+
+        tempdir(base.path())
+            .await
+            .expect("a shared work_dir with the sticky bit, like /tmp, is fine");
+    }
+
+    /// A link's target is checked, then the link is pointed somewhere else.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_work_dir_that_is_a_symlink_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        let link = root.path().join("link");
+
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let error = tempdir(&link)
+            .await
+            .expect_err("a symlinked work_dir should be refused");
+
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+
+        // `work_dir = ".../link/"`, which lstat would follow as written.
+        let slashed = std::path::PathBuf::from(format!("{}/", link.display()));
+
+        let error = tempdir(&slashed)
+            .await
+            .expect_err("a symlinked work_dir should be refused with a trailing slash too");
+
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+
+        tempdir(&real)
+            .await
+            .expect("the directory it points at is fine named directly");
+    }
+
+    /// Killing the shell alone leaves everything it started running, with
+    /// nothing watching it and nothing to stop it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_overrun_takes_what_the_script_started_with_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let pidfile = directory.path().join("pid");
+
+        // Seconds, so a shell slow to start still gets as far as the sleep
+        // before the timeout.
+        let mut config = config();
+        config.timeout_secs = 3;
+
+        // The sleep is the shell's child, not the shell.
+        let script = format!("sleep 300 & echo $! > {}; wait", pidfile.display());
+
+        let mut running = Box::pin(run(&config, "r1".into(), &script, &[]));
+        let pid = crate::process_group::pid_while_running(running.as_mut(), &pidfile).await;
+
+        let outcome = running.await;
+        assert!(outcome.output.contains("did not finish"), "{outcome:?}");
+
+        crate::process_group::assert_gone(&pid, "the script").await;
+    }
+
+    /// A script whose caller goes away mid-run takes what it started with it,
+    /// not only the shell.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_script_given_up_on_takes_what_it_started_with_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let pidfile = directory.path().join("pid");
+
+        let config = config();
+        let script = format!("sleep 300 & echo $! > {}; wait", pidfile.display());
+
+        let mut running = Box::pin(run(&config, "r1".into(), &script, &[]));
+        let pid = crate::process_group::pid_while_running(running.as_mut(), &pidfile).await;
+
+        drop(running);
+
+        crate::process_group::assert_gone(&pid, "the script").await;
+    }
+
+    /// Collecting all output before cutting it would let a script grow the
+    /// agent by whatever it could print before the timeout.
+    #[tokio::test]
+    async fn output_past_the_limit_is_dropped_as_it_arrives() {
+        use tokio::io::AsyncReadExt as _;
+
+        let captured = Captured::read(Some(tokio::io::repeat(b'x').take(8 * 1024 * 1024)), 1024);
+
+        let text = captured.settle().await;
+
+        assert_eq!(text.len(), 1025);
+    }
+
+    /// A dropped `Captured` stops its reader, so a stream that never closes (a
+    /// process outside the script's group holding the pipe) is not read
+    /// forever.
+    #[tokio::test]
+    async fn a_reader_does_not_outlive_its_script() {
+        let captured = Captured::read(Some(tokio::io::repeat(b'x')), 16);
+        let reader = captured.reader.abort_handle();
+
+        drop(captured);
+
+        for _ in 0..50 {
+            if reader.is_finished() {
+                return;
+            }
+
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        panic!("the reader was still running after its `Captured` was dropped");
+    }
+
+    /// A script that hands its stdout to something long-lived has still
+    /// finished.
+    #[tokio::test]
+    async fn a_backgrounded_process_does_not_hold_the_result() {
+        let started = std::time::Instant::now();
+
+        let outcome = run(&config(), "r1".into(), "sleep 20 & echo done", &[]).await;
+
+        assert_eq!(outcome.result, "ok", "{outcome:?}");
+        assert_eq!(outcome.output.trim(), "done");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
     #[tokio::test]
