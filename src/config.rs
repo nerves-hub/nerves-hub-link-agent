@@ -489,10 +489,12 @@ pub struct FwupConfig {
     pub binary: PathBuf,
     /// Public key fwup verifies the archive against.
     ///
-    /// Optional, and it should not be. NervesHub verifies the signature at
+    /// Required to install anything. NervesHub verifies the signature at
     /// upload, but that is a statement about the archive it stored, not about
-    /// the bytes that reached this device. Left optional only because a bench
-    /// setup often has no keys yet.
+    /// the bytes that reached this device. Without a key every update is
+    /// refused before it is downloaded. It is optional in the file only so
+    /// that an agent without one still starts and connects, and can be reached
+    /// to have it set.
     #[serde(default)]
     pub public_key: Option<String>,
     #[serde(default)]
