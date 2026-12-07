@@ -219,7 +219,9 @@ impl Fwup {
         let key = public_key(&self.config)
             .ok_or_else(|| Error::UpdateTool {
                 tool: "fwup",
-                message: format!("{NO_PUBLIC_KEY}, so the update was refused"),
+                message: format!(
+                    "{NO_PUBLIC_KEY}; updates are refused until update_tool.public_key is set"
+                ),
             })?
             .to_string();
 
@@ -253,11 +255,9 @@ impl Fwup {
             )));
         }
 
-        // Before fwup is given anything to install. fwup reads the archive's
-        // signed metadata off the start of the stream and checks it against
-        // the key; the uuid in it is the release the archive is. A checksum
-        // can be got past by an archive laid out for it, see the module docs,
-        // and this is what limits that to the release NervesHub sent.
+        // Before fwup is given anything to install: an archive laid out to beat
+        // the checksum (see the module docs) is then at worst the release
+        // NervesHub sent.
         let (head, signed) = self.signed_uuid(&mut response, &key).await?;
 
         if !signed.eq_ignore_ascii_case(&expected) {
