@@ -34,7 +34,7 @@
 //! a transfer that was altered without regard to how the agent works. It does
 //! not stop one built to get past it. Whoever serves the archive chooses its
 //! layout, and one with more than [`HELD_BACK`] bytes after the start of its
-//! central directory, which a maximum-length zip comment is enough for, is
+//! central directory, which a maximum-length zip comment is enough for, can be
 //! activated before the digest is known. Being certain would mean hashing the
 //! whole archive before fwup saw any of it, which is the staging this tool
 //! exists to avoid.
@@ -126,9 +126,9 @@ impl Fwup {
 
         let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
 
-        // A warning and not a refusal to start: an agent that is running can
-        // still be reached, and its config fixed, by the same fleet tooling
-        // that would otherwise have to be replaced by a visit to the device.
+        // A warning and not a refusal to start: a running agent can still be
+        // reached and its config fixed remotely, where one that refused to
+        // start would need a visit to the device.
         if public_key(&config).is_none() {
             log::warn!("fwup: {NO_PUBLIC_KEY}; every update will be refused until it is set");
         }
@@ -379,9 +379,8 @@ impl Fwup {
         // does not match here was not known in time: the archive was laid out
         // so that fwup reached its central directory before the held-back tail,
         // or fwup closed its stdin early. Either way the new slot may already
-        // be the one the device boots next, and the error says so rather than
-        // claiming the tail was withheld. The install is reported as failed and
-        // the agent does not reboot into it.
+        // be the one the device boots next. The install is reported as failed
+        // and the agent does not reboot into it.
         if let Some(expected) = update.checksum.as_deref() {
             if !expected.eq_ignore_ascii_case(&transferred.digest) {
                 return Err(mismatch(
@@ -408,11 +407,10 @@ impl Fwup {
 
     /// The uuid in the archive's signed metadata, and the bytes read to find it.
     ///
-    /// fwup reads it, not the agent: `fwup -m` verifies `meta.conf` against
-    /// `public_key` and prints it, from the start of the archive alone. The
-    /// install is then fed the same bytes and parses them with the same code,
-    /// so the two cannot disagree about what the archive is. Reading stops when
-    /// fwup has what it needs and stops reading, or at [`MAX_HEAD`].
+    /// `fwup -m` verifies `meta.conf` against `public_key` and prints it, from
+    /// the start of the archive alone. Reading stops when fwup stops reading, or
+    /// at [`MAX_HEAD`]. A bad signature or a missing uuid is an error carrying
+    /// fwup's stderr.
     async fn signed_uuid(
         &self,
         response: &mut crate::http::Response,
@@ -536,7 +534,7 @@ fn mismatch(expected: &str, digest: &str, consequence: &str) -> Error {
     ))
 }
 
-/// The most of an archive's start read to find its signed metadata.
+/// How much of an archive's start is read, at most, to find its signed metadata.
 ///
 /// `meta.conf` is the second entry in the archive, after its signature, and is
 /// a few kilobytes even for a system with many tasks. fwup stops reading once
