@@ -178,6 +178,10 @@ async fn a_large_archive_that_fails_its_checksum_is_written_but_not_activated() 
         error.to_string().contains("checksum mismatch"),
         "unhelpful error: {error}"
     );
+
+    // Written, so the hold-back is what was tested and not the case above
+    // again, where fwup was given nothing. And not activated.
+    assert_eq!(slot_contents(&disk, ROOTFS_B_LBA), "rootfs version 2");
     assert_eq!(live_slot(&disk), ROOTFS_A_LBA);
 }
 
