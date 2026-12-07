@@ -107,7 +107,8 @@ hyper-rustls = { version = "0.27", default-features = false, features = [
 ] }
 http-body-util = "0.1"
 bytes = "1"
-# killpg, to kill a command together with what it started.
+# killpg, to kill a command together with what it started, and geteuid, to
+# check who owns the scripts work_dir.
 libc = "0.2"
 portable-pty = "0.9"
 

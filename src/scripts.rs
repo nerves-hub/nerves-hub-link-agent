@@ -382,19 +382,24 @@ async fn write_script(
     text: &str,
     executable: bool,
 ) -> Result<(), std::io::Error> {
-    let mut file = tokio::fs::File::create(path).await?;
+    let mut options = tokio::fs::OpenOptions::new();
+
+    // `create_new`, so a file or a symlink already at this path is an error
+    // rather than something to write through.
+    options.write(true).create_new(true);
+
+    // The owner alone, from the moment it exists. A script is as likely as
+    // anything on the device to have a credential pasted into it.
+    #[cfg(unix)]
+    options.mode(if executable { 0o700 } else { 0o600 });
+
+    #[cfg(not(unix))]
+    let _ = executable;
+
+    let mut file = options.open(path).await?;
     file.write_all(text.as_bytes()).await?;
     file.flush().await?;
     drop(file);
-
-    if executable {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).await?;
-        }
-    }
 
     Ok(())
 }
@@ -404,12 +409,15 @@ async fn write_script(
 /// Two scripts can be in flight at once and must not share a path. The clock
 /// alone is not enough for that: `SystemTime::now()` is not guaranteed to
 /// advance between two calls, and on a fast machine two scripts starting
-/// together get the same reading and then the same directory — where the second
-/// one's `create_dir_all` succeeds on the first one's directory and they
-/// overwrite each other's `script` file.
+/// together get the same reading and then the same directory.
 ///
 /// So the name carries a counter as well, which cannot repeat within a process,
 /// alongside the pid and clock which separate one process from another.
+///
+/// The directory is created with mode `0700` and must not already exist, so
+/// one made first by someone else under a shared `work_dir` is an error rather
+/// than reused, and it is never open to the umask. A `work_dir` that someone
+/// else could rename entries in is refused; see [`refuse_a_shared_base`].
 async fn tempdir(base: &std::path::Path) -> Result<std::path::PathBuf, std::io::Error> {
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -427,16 +435,73 @@ async fn tempdir(base: &std::path::Path) -> Result<std::path::PathBuf, std::io::
 
     let directory = base.join(unique);
 
-    tokio::fs::create_dir_all(&directory).await?;
+    tokio::fs::create_dir_all(base).await?;
 
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
+    refuse_a_shared_base(base).await?;
 
-        tokio::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).await?;
-    }
+    let mut builder = tokio::fs::DirBuilder::new();
+
+    #[cfg(unix)]
+    builder.mode(0o700);
+
+    builder.create(&directory).await?;
 
     Ok(directory)
+}
+
+/// Refuse a `work_dir` that anyone but the agent could rename entries in.
+///
+/// The staging directory is private, but its name in `work_dir` is not.
+/// Whoever can rename entries there can move the agent's directory aside and
+/// put one of their own at the same name, with their own `script` in it, and
+/// the agent runs that by path. So `work_dir` must be owned by the agent or by
+/// root, and if anyone else may write to it, it must have the sticky bit,
+/// which leaves renaming an entry to the entry's owner. It must not be a
+/// symbolic link either, since a link's target can change after it is checked.
+#[cfg(unix)]
+async fn refuse_a_shared_base(base: &std::path::Path) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::MetadataExt;
+
+    let shared = |why: String| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{} {why}, so a staged script could be swapped for another before it runs",
+                base.display()
+            ),
+        ))
+    };
+
+    // lstat, not stat: a symbolic link at `base` belongs to whoever made it,
+    // and they can point it elsewhere after its target has been checked.
+    // Rebuilt from its components first, because a trailing separator makes
+    // lstat follow a link at the end of the path.
+    let unslashed: std::path::PathBuf = base.components().collect();
+    let metadata = tokio::fs::symlink_metadata(&unslashed).await?;
+
+    if metadata.file_type().is_symlink() {
+        return shared("is a symbolic link, which can be pointed elsewhere".into());
+    }
+
+    // The uid the agent runs as, and not read back from anything under
+    // `base`, which whoever owns `base` could have swapped in the meantime.
+    //
+    // SAFETY: geteuid takes nothing, touches no memory and cannot fail.
+    let agent = unsafe { libc::geteuid() };
+
+    if metadata.uid() != agent && metadata.uid() != 0 {
+        return shared(format!(
+            "is owned by uid {}, not by the agent or root",
+            metadata.uid()
+        ));
+    }
+
+    if metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0 {
+        return shared("can be written to by others and has no sticky bit".into());
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -658,6 +723,90 @@ mod tests {
 
         assert_eq!(outcome.result, "error");
         assert!(outcome.output.contains("did not finish"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_script_is_private_to_the_agent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = tempfile::tempdir().unwrap();
+        let directory = tempdir(base.path()).await.unwrap();
+        let path = directory.join("script");
+
+        write_script(&path, "echo", false).await.unwrap();
+
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        assert_eq!(mode(&directory), 0o700);
+        assert_eq!(mode(&path), 0o600);
+
+        // Something already at the path is refused, not written through.
+        assert!(write_script(&path, "echo", false).await.is_err());
+    }
+
+    /// Others who can write to `work_dir` could rename the staging directory
+    /// and put their own at its name, unless the sticky bit stops them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_work_dir_others_could_rename_in_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = tempfile::tempdir().unwrap();
+        let chmod = |mode| {
+            std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+
+        chmod(0o777);
+
+        let error = tempdir(base.path())
+            .await
+            .expect_err("a shared work_dir should be refused");
+
+        assert!(error.to_string().contains("no sticky bit"), "{error}");
+        assert_eq!(
+            std::fs::read_dir(base.path()).unwrap().count(),
+            0,
+            "nothing should be staged in a refused work_dir"
+        );
+
+        chmod(0o1777);
+
+        tempdir(base.path())
+            .await
+            .expect("a shared work_dir with the sticky bit, like /tmp, is fine");
+    }
+
+    /// A link's target is checked, then the link is pointed somewhere else.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_work_dir_that_is_a_symlink_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        let link = root.path().join("link");
+
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let error = tempdir(&link)
+            .await
+            .expect_err("a symlinked work_dir should be refused");
+
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+
+        // `work_dir = ".../link/"`, which lstat would follow as written.
+        let slashed = std::path::PathBuf::from(format!("{}/", link.display()));
+
+        let error = tempdir(&slashed)
+            .await
+            .expect_err("a symlinked work_dir should be refused with a trailing slash too");
+
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+
+        tempdir(&real)
+            .await
+            .expect("the directory it points at is fine named directly");
     }
 
     /// Killing the shell alone leaves everything it started running, with
