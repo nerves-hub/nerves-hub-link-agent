@@ -44,10 +44,10 @@
 //! `meta.conf`, not the zip around it, so any release the fleet ever signed,
 //! padded at the end, would pass it and get past the checksum: a downgrade to
 //! whatever that release got wrong. So before fwup is given anything to
-//! install, it reads the archive's signed metadata off the start of the stream
-//! (`fwup -m`, checked against `public_key`), and the uuid in it has to be the
-//! one NervesHub sent. An archive that gets past the checksum is then at worst
-//! the release the update was for, with something appended.
+//! install, the agent has fwup read the archive's signed metadata off the start
+//! of the stream (`fwup -m`, checked against `public_key`), and the uuid in it
+//! has to be the one NervesHub sent. An archive that gets past the checksum is
+//! then at worst the release the update was for, with something appended.
 //!
 //! The uuid is read by fwup and not by the agent. The install is fed the same
 //! bytes and reads them with the same code, so the check and the install cannot
