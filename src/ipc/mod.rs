@@ -490,7 +490,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Lines<R> {
 
             if self.partial.len() > MAX_LINE_BYTES {
                 return Err(Error::Ipc(format!(
-                    "a line longer than {MAX_LINE_BYTES} bytes"
+                    "client sent a line longer than {MAX_LINE_BYTES} bytes"
                 )));
             }
 
