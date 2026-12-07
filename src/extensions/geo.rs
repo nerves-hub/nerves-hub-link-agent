@@ -98,12 +98,9 @@ async fn whenwhere(client: &crate::http::Client, base: &str) -> Result<Value, Er
 }
 
 async fn run_command(command: &str) -> Result<Value, Error> {
-    let output = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .output()
+    let output = super::run_command(command)
         .await
-        .map_err(|e| Error::Ipc(format!("geo command {command:?}: {e}")))?;
+        .map_err(|e| Error::Ipc(format!("geo command: {e}")))?;
 
     if !output.status.success() {
         return Err(Error::Ipc(format!(
