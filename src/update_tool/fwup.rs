@@ -177,7 +177,8 @@ impl Fwup {
 
         if !response.is_success() {
             return Err(Error::Download(format!(
-                "{url} returned {}",
+                "{} returned {}",
+                crate::http::redact(url),
                 response.status()
             )));
         }

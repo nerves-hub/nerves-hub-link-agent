@@ -140,7 +140,7 @@ impl Client {
     pub async fn get_with(&self, url: &str, headers: &[(&str, &str)]) -> Result<Response, Error> {
         let mut uri: Uri = url
             .parse()
-            .map_err(|e| Error::Download(format!("{url} is not a url: {e}")))?;
+            .map_err(|e| Error::Download(format!("{} is not a url: {e}", redact(url))))?;
 
         for _ in 0..MAX_REDIRECTS {
             let response = self.send(&uri, headers).await?;
@@ -163,11 +163,12 @@ impl Client {
             }
 
             uri = target;
-            log::debug!("following redirect to {uri}");
+            log::debug!("following redirect to {}", redact(&uri.to_string()));
         }
 
         Err(Error::Download(format!(
-            "{url} redirected more than {MAX_REDIRECTS} times"
+            "{} redirected more than {MAX_REDIRECTS} times",
+            redact(url)
         )))
     }
 
@@ -303,6 +304,19 @@ impl Response {
     }
 }
 
+/// A URL with its query and fragment replaced by `?…`, for logs and error
+/// messages.
+///
+/// A presigned URL carries its signature in the query. Errors are logged, and
+/// a failed install reports its reason to NervesHub and to every IPC
+/// subscriber, none of which is a place for a credential that still works.
+pub fn redact(url: &str) -> String {
+    match url.find(['?', '#']) {
+        Some(end) => format!("{}?…", &url[..end]),
+        None => url.to_string(),
+    }
+}
+
 /// Check that a firmware URL from the server is an http or https URL.
 ///
 /// Returns `url` unchanged, or `Error::Download` if the scheme is anything else
@@ -396,7 +410,7 @@ fn resolve(base: &Uri, location: &str) -> Result<Uri, Error> {
 
     let target: Uri = location
         .parse()
-        .map_err(|e| Error::Download(format!("redirect to {location}: {e}")))?;
+        .map_err(|e| Error::Download(format!("redirect to {}: {e}", redact(location))))?;
 
     if target.scheme().is_some() {
         return Ok(target);
@@ -413,7 +427,7 @@ fn resolve(base: &Uri, location: &str) -> Result<Uri, Error> {
     }
 
     Uri::from_parts(parts)
-        .map_err(|e| Error::Download(format!("resolving redirect to {location}: {e}")))
+        .map_err(|e| Error::Download(format!("resolving redirect to {}: {e}", redact(location))))
 }
 
 #[cfg(test)]
@@ -424,6 +438,15 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
+
+    #[test]
+    fn a_presigned_url_loses_its_signature_in_messages() {
+        assert_eq!(
+            redact("https://s3.example/fw/a.fw?X-Amz-Signature=abc&x=1"),
+            "https://s3.example/fw/a.fw?…"
+        );
+        assert_eq!(redact("https://s3.example/a.fw"), "https://s3.example/a.fw");
+    }
 
     #[test]
     fn a_redirect_may_not_leave_https() {

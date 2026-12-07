@@ -166,7 +166,7 @@ impl Sandbox {
         if !response.is_success() {
             return Err(Error::Download(format!(
                 "{} returned {}",
-                url,
+                crate::http::redact(url),
                 response.status()
             )));
         }

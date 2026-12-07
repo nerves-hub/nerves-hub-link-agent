@@ -39,11 +39,20 @@ const DEFAULT_KEY_LENGTH: usize = 32;
 const DEFAULT_MAX_AGE_SECS: i64 = 86_400;
 
 /// A shared secret issued by NervesHub, for a product or a single device.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SharedSecret {
     /// The key, `nhp_…` for a product secret or `nhd_…` for a device one.
     pub key: String,
     pub secret: String,
+}
+
+impl std::fmt::Debug for SharedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedSecret")
+            .field("key", &self.key)
+            .field("secret", &"[redacted]")
+            .finish()
+    }
 }
 
 impl SharedSecret {
