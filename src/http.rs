@@ -287,6 +287,29 @@ impl Response {
     }
 }
 
+/// Check that a firmware URL from the server is an http or https URL.
+///
+/// Returns `url` unchanged, or `Error::Download` if the scheme is anything else
+/// or the URL contains whitespace or control characters. For RAUC the URL
+/// becomes a program argument, where a leading `-` would be read as an option
+/// and a bare path would install a file already on the device. `http` is
+/// allowed because a NervesHub in development serves firmware that way.
+pub fn firmware_url(url: &str) -> Result<&str, Error> {
+    let lowered = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+
+    let web = lowered.starts_with("https://") || lowered.starts_with("http://");
+
+    if !web || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(Error::Download(
+            "refusing the firmware url: it must be http or https, with no whitespace or \
+             control characters"
+                .into(),
+        ));
+    }
+
+    Ok(url)
+}
+
 /// An error and everything under it.
 ///
 /// hyper's own `Display` is only the outermost layer: a refused connection
@@ -380,6 +403,26 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
+
+    #[test]
+    fn only_web_addresses_are_firmware_urls() {
+        assert!(firmware_url("https://example.test/a.fw?sig=1").is_ok());
+        assert!(firmware_url("HTTP://example.test/a.fw").is_ok());
+
+        // An option to rauc, a file already on the device, another scheme,
+        // and a URL with something smuggled in after it.
+        for url in [
+            "--ignore-compatible",
+            "/tmp/evil.raucb",
+            "file:///tmp/evil.raucb",
+            "ftp://example.test/a.fw",
+            "https://example.test/a.fw --tls-no-verify",
+            "https://example.test/a.fw\n",
+            "",
+        ] {
+            assert!(firmware_url(url).is_err(), "{url:?} was accepted");
+        }
+    }
 
     /// Short enough to keep the tests quick, long enough that a loaded machine
     /// does not mistake a slow write for a stall.
