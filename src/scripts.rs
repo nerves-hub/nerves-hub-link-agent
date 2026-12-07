@@ -437,18 +437,15 @@ async fn tempdir(base: &std::path::Path) -> Result<std::path::PathBuf, std::io::
 
     tokio::fs::create_dir_all(base).await?;
 
+    #[cfg(unix)]
+    refuse_a_shared_base(base).await?;
+
     let mut builder = tokio::fs::DirBuilder::new();
 
     #[cfg(unix)]
     builder.mode(0o700);
 
     builder.create(&directory).await?;
-
-    #[cfg(unix)]
-    if let Err(e) = refuse_a_shared_base(base, &directory).await {
-        let _ = tokio::fs::remove_dir(&directory).await;
-        return Err(e);
-    }
 
     Ok(directory)
 }
@@ -462,10 +459,7 @@ async fn tempdir(base: &std::path::Path) -> Result<std::path::PathBuf, std::io::
 /// root, and if anyone else may write to it, it must have the sticky bit,
 /// which leaves renaming an entry to the entry's owner.
 #[cfg(unix)]
-async fn refuse_a_shared_base(
-    base: &std::path::Path,
-    ours: &std::path::Path,
-) -> Result<(), std::io::Error> {
+async fn refuse_a_shared_base(base: &std::path::Path) -> Result<(), std::io::Error> {
     use std::os::unix::fs::MetadataExt;
 
     let shared = |why: String| {
@@ -480,8 +474,11 @@ async fn refuse_a_shared_base(
 
     let metadata = tokio::fs::metadata(base).await?;
 
-    // Made a moment ago by the agent, so owned by whoever the agent runs as.
-    let agent = tokio::fs::metadata(ours).await?.uid();
+    // The uid the agent runs as, and not read back from anything under
+    // `base`, which whoever owns `base` could have swapped in the meantime.
+    //
+    // SAFETY: geteuid takes nothing, touches no memory and cannot fail.
+    let agent = unsafe { libc::geteuid() };
 
     if metadata.uid() != agent && metadata.uid() != 0 {
         return shared(format!(
@@ -760,7 +757,7 @@ mod tests {
         assert_eq!(
             std::fs::read_dir(base.path()).unwrap().count(),
             0,
-            "the refused staging directory should not be left behind"
+            "nothing should be staged in a refused work_dir"
         );
 
         chmod(0o1777);
