@@ -21,12 +21,16 @@ RUN cargo build --release --locked --all-features
 # on every architecture rather than whichever one had a package.
 FROM debian:bookworm-slim AS fwup
 ARG FWUP_VERSION=1.16.0
+# SHA-256 of the release tarball; a version bump needs it bumped too. fwup is
+# what writes the disk in every image built from this file.
+ARG FWUP_SHA256=a07b79268247ecee134a916ab928914be2a4ecbac0bc5e5f19212ec36ecb5c21
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential ca-certificates curl \
         libarchive-dev libconfuse-dev libsodium-dev pkg-config \
     && curl -fsSL -o /tmp/fwup.tar.gz \
         "https://github.com/fwup-home/fwup/releases/download/v${FWUP_VERSION}/fwup-${FWUP_VERSION}.tar.gz" \
+    && echo "${FWUP_SHA256}  /tmp/fwup.tar.gz" | sha256sum --check --strict --quiet - \
     && tar -xzf /tmp/fwup.tar.gz -C /tmp \
     && cd "/tmp/fwup-${FWUP_VERSION}" \
     && ./configure --prefix=/usr/local \

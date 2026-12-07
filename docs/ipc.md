@@ -183,3 +183,7 @@ immediately rather than leaving the agent parked on an id.
 There is none beyond the filesystem. Anyone who can open the socket can approve
 an update, defer a reboot, and read the device's identity — set `ipc.group` and
 `ipc.mode` accordingly.
+
+`ipc.group` is a group name or a numeric gid. The agent must be a member of it
+(or root) to give the socket to it, and refuses to start if it cannot. The
+socket appears at its path with its final mode and group already set.

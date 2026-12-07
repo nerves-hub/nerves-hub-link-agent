@@ -18,6 +18,9 @@
 //! them and reqwest did, so this is the one behaviour that had to be rebuilt
 //! rather than merely rewired.
 //!
+//! One kind is refused: from `https` to anything else. A download that began
+//! over TLS stays there.
+//!
 //! # Timeouts
 //!
 //! hyper has none of its own, so a download on a connection that died without
@@ -51,6 +54,9 @@ use crate::error::Error;
 /// Enough for a presigned URL that redirects to object storage, and few enough
 /// that a loop is an error rather than a hang.
 const MAX_REDIRECTS: usize = 10;
+
+/// The most a JSON response may hold; [`Response::json`] fails past it.
+const MAX_JSON_BYTES: usize = 64 * 1024;
 
 type Connector = hyper_rustls::HttpsConnector<HttpConnector>;
 
@@ -137,7 +143,7 @@ impl Client {
     pub async fn get_with(&self, url: &str, headers: &[(&str, &str)]) -> Result<Response, Error> {
         let mut uri: Uri = url
             .parse()
-            .map_err(|e| Error::Download(format!("{url} is not a url: {e}")))?;
+            .map_err(|e| Error::Download(format!("{} is not a url: {e}", redact(url))))?;
 
         for _ in 0..MAX_REDIRECTS {
             let response = self.send(&uri, headers).await?;
@@ -146,12 +152,26 @@ impl Client {
                 return Ok(response);
             };
 
-            uri = resolve(&uri, location)?;
-            log::debug!("following redirect to {uri}");
+            let target = resolve(&uri, location)?;
+
+            // An authenticated response must not hand the rest of the transfer
+            // to whoever is on the path, which is what leaving TLS would do.
+            if leaves_tls(&uri, &target) {
+                return Err(Error::Download(format!(
+                    "{} redirected from https to {} on {}, which is not followed",
+                    uri.host().unwrap_or("the server"),
+                    target.scheme_str().unwrap_or("no scheme"),
+                    target.host().unwrap_or("another server")
+                )));
+            }
+
+            uri = target;
+            log::debug!("following redirect to {}", redact(&uri.to_string()));
         }
 
         Err(Error::Download(format!(
-            "{url} redirected more than {MAX_REDIRECTS} times"
+            "{} redirected more than {MAX_REDIRECTS} times",
+            redact(url)
         )))
     }
 
@@ -274,17 +294,81 @@ impl Response {
 
     /// The whole body, parsed as JSON. Only for responses known to be small —
     /// firmware goes through [`Response::chunk`].
+    ///
+    /// Fails if the body is larger than [`MAX_JSON_BYTES`], or has not all
+    /// arrived within one stall timeout of this being called. The second
+    /// limit is on the whole body, where a download's is on each part of it:
+    /// a server sending a byte at a time never stalls, and callers await this
+    /// from the session loop.
     pub async fn json(mut self) -> Result<serde_json::Value, Error> {
-        // A chunk at a time rather than `collect`, so a lookup whose server
-        // goes quiet stalls out the same way a download does.
+        let deadline = tokio::time::Instant::now() + self.stall;
         let mut body = Vec::new();
 
-        while let Some(chunk) = self.chunk().await? {
+        loop {
+            let chunk = match tokio::time::timeout_at(deadline, self.chunk()).await {
+                Ok(Ok(Some(chunk))) => chunk,
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    return Err(Error::Download(format!(
+                        "{} did not finish sending JSON within {:?} ({} bytes received)",
+                        self.host,
+                        self.stall,
+                        body.len()
+                    )))
+                }
+            };
+
+            // The body is held in memory, and nothing the agent asks for as
+            // JSON is more than a few hundred bytes.
+            if body.len() + chunk.len() > MAX_JSON_BYTES {
+                return Err(Error::Download(format!(
+                    "{} answered with more than {MAX_JSON_BYTES} bytes of JSON",
+                    self.host
+                )));
+            }
+
             body.extend_from_slice(&chunk);
         }
 
         serde_json::from_slice(&body).map_err(Error::Json)
     }
+}
+
+/// A URL with its query and fragment replaced by `?…`, for logs and error
+/// messages.
+///
+/// A presigned URL carries its signature in the query. Errors are logged, and
+/// a failed install reports its reason to NervesHub and to every IPC
+/// subscriber, none of which is a place for a credential that still works.
+pub fn redact(url: &str) -> String {
+    match url.find(['?', '#']) {
+        Some(end) => format!("{}?…", &url[..end]),
+        None => url.to_string(),
+    }
+}
+
+/// Check that a firmware URL from the server is an http or https URL.
+///
+/// Returns `url` unchanged, or `Error::Download` if the scheme is anything else
+/// or the URL contains whitespace or control characters. For RAUC the URL
+/// becomes a program argument, where a leading `-` would be read as an option
+/// and a bare path would install a file already on the device. `http` is
+/// allowed because a NervesHub in development serves firmware that way.
+pub fn firmware_url(url: &str) -> Result<&str, Error> {
+    let lowered = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+
+    let web = lowered.starts_with("https://") || lowered.starts_with("http://");
+
+    if !web || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(Error::Download(
+            "refusing the firmware url: it must be http or https, with no whitespace or \
+             control characters"
+                .into(),
+        ));
+    }
+
+    Ok(url)
 }
 
 /// An error and everything under it.
@@ -335,6 +419,11 @@ fn redirect_target(response: &Response) -> Option<&str> {
     redirect.then(|| response.headers.get(LOCATION)?.to_str().ok())?
 }
 
+/// Whether following `to` from `from` would give up TLS.
+fn leaves_tls(from: &Uri, to: &Uri) -> bool {
+    from.scheme_str() == Some("https") && to.scheme_str() != Some("https")
+}
+
 /// Resolve a `Location` against the request it answered.
 ///
 /// Written out rather than reached for from the `url` crate, which pulls idna
@@ -352,7 +441,7 @@ fn resolve(base: &Uri, location: &str) -> Result<Uri, Error> {
 
     let target: Uri = location
         .parse()
-        .map_err(|e| Error::Download(format!("redirect to {location}: {e}")))?;
+        .map_err(|e| Error::Download(format!("redirect to {}: {e}", redact(location))))?;
 
     if target.scheme().is_some() {
         return Ok(target);
@@ -369,7 +458,7 @@ fn resolve(base: &Uri, location: &str) -> Result<Uri, Error> {
     }
 
     Uri::from_parts(parts)
-        .map_err(|e| Error::Download(format!("resolving redirect to {location}: {e}")))
+        .map_err(|e| Error::Download(format!("resolving redirect to {}: {e}", redact(location))))
 }
 
 #[cfg(test)]
@@ -380,6 +469,56 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
+
+    #[test]
+    fn a_presigned_url_loses_its_signature_in_messages() {
+        assert_eq!(
+            redact("https://s3.example/fw/a.fw?X-Amz-Signature=abc&x=1"),
+            "https://s3.example/fw/a.fw?…"
+        );
+        assert_eq!(redact("https://s3.example/a.fw"), "https://s3.example/a.fw");
+    }
+
+    #[test]
+    fn a_redirect_may_not_leave_https() {
+        let secure: Uri = "https://hub.example/firmware/1".parse().unwrap();
+        let plain: Uri = "http://hub.example/firmware/1".parse().unwrap();
+
+        let to = |location: &str| resolve(&secure, location).unwrap();
+
+        assert!(leaves_tls(&secure, &to("http://elsewhere.example/a.fw")));
+
+        // To another https host, and to a path on the same one.
+        assert!(!leaves_tls(&secure, &to("https://s3.example/a.fw?sig=1")));
+        assert!(!leaves_tls(&secure, &to("/firmware/2")));
+
+        // A development server on plain http may redirect as it likes: there
+        // was no TLS to leave.
+        assert!(!leaves_tls(
+            &plain,
+            &resolve(&plain, "http://elsewhere.example/a.fw").unwrap()
+        ));
+    }
+
+    #[test]
+    fn only_web_addresses_are_firmware_urls() {
+        assert!(firmware_url("https://example.test/a.fw?sig=1").is_ok());
+        assert!(firmware_url("HTTP://example.test/a.fw").is_ok());
+
+        // An option to rauc, a file already on the device, another scheme,
+        // and a URL with something smuggled in after it.
+        for url in [
+            "--ignore-compatible",
+            "/tmp/evil.raucb",
+            "file:///tmp/evil.raucb",
+            "ftp://example.test/a.fw",
+            "https://example.test/a.fw --tls-no-verify",
+            "https://example.test/a.fw\n",
+            "",
+        ] {
+            assert!(firmware_url(url).is_err(), "{url:?} was accepted");
+        }
+    }
 
     /// Short enough to keep the tests quick, long enough that a loaded machine
     /// does not mistake a slow write for a stall.
@@ -586,5 +725,78 @@ mod tests {
             resolved.to_string(),
             "http://hub.example/firmware/1?sig=abc"
         );
+    }
+
+    /// The geo lookup goes to a plain-http service by default, so whatever is
+    /// on the path can answer, with as much as it likes.
+    #[tokio::test]
+    async fn a_json_body_that_does_not_end_is_given_up_on() {
+        let url = server(|mut socket| async move {
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n")
+                .await;
+
+            let chunk = format!("{:x}\r\n{}\r\n", 4096, " ".repeat(4096));
+
+            // Far more than the limit, and it stops only when the client does.
+            for _ in 0..4096 {
+                if socket.write_all(chunk.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+
+        let error = client()
+            .get(&url)
+            .await
+            .unwrap()
+            .json()
+            .await
+            .expect_err("an endless body is not JSON");
+
+        assert!(
+            matches!(&error, Error::Download(m) if m.starts_with("127.0.0.1")
+                && m.contains(&format!("more than {MAX_JSON_BYTES} bytes"))),
+            "got: {error}"
+        );
+    }
+
+    /// Or as slowly as it likes. A byte at a time never trips the stall
+    /// timeout, which restarts with every chunk.
+    #[tokio::test]
+    async fn a_json_body_that_trickles_is_given_up_on() {
+        let url = server(|mut socket| async move {
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n")
+                .await;
+
+            // Well inside the stall timeout each time, for far longer than it.
+            for _ in 0..200 {
+                if socket.write_all(b"1\r\n \r\n").await.is_err() {
+                    break;
+                }
+
+                tokio::time::sleep(STALL / 5).await;
+            }
+        })
+        .await;
+
+        let started = Instant::now();
+
+        let error = client()
+            .get(&url)
+            .await
+            .unwrap()
+            .json()
+            .await
+            .expect_err("a body that never finishes is not JSON");
+
+        assert!(
+            matches!(&error, Error::Download(m) if m.starts_with("127.0.0.1")
+                && m.contains("did not finish sending JSON within")),
+            "got: {error}"
+        );
+        assert!(started.elapsed() < STALL * 4, "{:?}", started.elapsed());
     }
 }

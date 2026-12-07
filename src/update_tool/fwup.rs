@@ -13,11 +13,45 @@
 //! and because the write goes to the *inactive* slot, a failure leaves the
 //! running system exactly as it was.
 //!
+//! `public_key` is required. An agent without one still starts, connects and
+//! answers, so the device can be reached and its config fixed, but it refuses
+//! every update before downloading any of it. NervesHub checks the signature
+//! when the firmware is uploaded, which says nothing about the bytes that
+//! reach the device, and without a key on the device nothing else would.
+//!
 //! The agent also hashes the bytes it forwards and compares them with the
 //! checksum NervesHub sent. That is a weaker check than fwup's and it is not
 //! redundant: it distinguishes "the transfer went wrong" from "the archive is
 //! not what this device will accept", which are different problems with
 //! different fixes.
+//!
+//! The check has to come before the new slot is made active, which streaming
+//! makes awkward: the digest is not known until the last byte, and fwup has the
+//! archive by then. The agent holds back the end of the archive, see
+//! [`HELD_BACK`], and releases it only when the digest matches.
+//!
+//! That stops an archive that is merely wrong: the wrong file, a stale object,
+//! a transfer that was altered without regard to how the agent works. It does
+//! not stop one built to get past it. Whoever serves the archive chooses its
+//! layout, and one with more than [`HELD_BACK`] bytes after the start of its
+//! central directory, which a maximum-length zip comment is enough for, can be
+//! activated before the digest is known. Being certain would mean hashing the
+//! whole archive before fwup saw any of it, which is the staging this tool
+//! exists to avoid.
+//!
+//! Against a firmware source that is hostile and not merely unreliable, the
+//! control is the signature, and the signature alone is not enough. It covers
+//! `meta.conf`, not the zip around it, so any release the fleet ever signed,
+//! padded at the end, would pass it and get past the checksum: a downgrade to
+//! whatever that release got wrong. So before fwup is given anything to
+//! install, the agent has fwup read the archive's signed metadata off the start
+//! of the stream (`fwup -m`, checked against `public_key`), and the uuid in it
+//! has to be the one NervesHub sent. An archive that gets past the checksum is
+//! then at worst the release the update was for, with something appended.
+//!
+//! The uuid is read by fwup and not by the agent. The install is fed the same
+//! bytes and reads them with the same code, so the check and the install cannot
+//! disagree about which release an archive is.
 //!
 //! # Deltas
 //!
@@ -25,6 +59,10 @@
 //! exactly like a full one, gated server-side on the fwup version this device
 //! reports at join. So the only obligation to deltas is to report that version
 //! honestly.
+//!
+//! A delta passes the uuid check like a full archive. NervesHub makes one by
+//! copying the target release's archive and replacing only the data files that
+//! changed, so its signed `meta.conf`, and the uuid in it, are the target's.
 
 use std::process::Stdio;
 
@@ -39,6 +77,21 @@ use crate::{FirmwareMeta, Stage, UpdatePayload};
 /// failed first. One that did has already finished, and one that did not ends
 /// at its next write, so this only matters when the server has gone quiet.
 const TRANSFER_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What is wrong when there is no key to verify an archive with.
+const NO_PUBLIC_KEY: &str =
+    "no public_key is configured, so this device cannot verify a firmware signature";
+
+/// The key fwup verifies archives against, if one is configured.
+///
+/// A blank value counts as none: it is a key left out, not one that was set.
+fn public_key(config: &FwupConfig) -> Option<&str> {
+    config
+        .public_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+}
 
 pub struct Fwup {
     config: FwupConfig,
@@ -74,11 +127,11 @@ impl Fwup {
 
         let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
 
-        if config.public_key.is_none() {
-            log::warn!(
-                "fwup: no public_key configured — archives will be applied without \
-                 verifying their signature on this device"
-            );
+        // A warning and not a refusal to start: a running agent can still be
+        // reached and its config fixed remotely, where one that refused to
+        // start would need a visit to the device.
+        if public_key(&config).is_none() {
+            log::warn!("fwup: {NO_PUBLIC_KEY}; every update will be refused until update_tool.public_key is set");
         }
 
         log::info!("fwup {version} writing to {}", config.device.display());
@@ -162,26 +215,60 @@ impl Fwup {
         client: &crate::http::Client,
         mut progress: impl FnMut(Stage, u8),
     ) -> Result<Installed, Error> {
+        // Before anything is downloaded. An archive this device cannot verify
+        // is not installed, whatever else is true of it.
+        let key = public_key(&self.config)
+            .ok_or_else(|| Error::UpdateTool {
+                tool: "fwup",
+                message: format!(
+                    "{NO_PUBLIC_KEY}; updates are refused until update_tool.public_key is set"
+                ),
+            })?
+            .to_string();
+
         let url = update
             .firmware_url
             .as_deref()
-            .ok_or_else(|| Error::Download("update has no firmware url".into()))?;
+            .ok_or_else(|| Error::Download("update has no firmware url".into()))
+            .and_then(crate::http::firmware_url)?;
 
         let meta = update
             .firmware_meta
             .clone()
             .ok_or_else(|| Error::Download("update has no firmware metadata".into()))?;
 
-        let response = client.get(url).await?;
+        // What the archive's signed metadata has to say it is. Without it a
+        // correctly signed archive of any release the fleet has ever had would
+        // do, an older one included.
+        let expected = meta.uuid.clone().ok_or_else(|| {
+            Error::Download(
+                "the update names no firmware uuid, so the archive cannot be matched to it".into(),
+            )
+        })?;
+
+        let mut response = client.get(url).await?;
 
         if !response.is_success() {
             return Err(Error::Download(format!(
-                "{url} returned {}",
+                "{} returned {}",
+                crate::http::redact(url),
                 response.status()
             )));
         }
 
-        let mut child = self.spawn()?;
+        // Before fwup is given anything to install: an archive laid out to beat
+        // the checksum (see the module docs) is then at worst the release
+        // NervesHub sent.
+        let (head, signed) = self.signed_uuid(&mut response, &key).await?;
+
+        if !signed.eq_ignore_ascii_case(&expected) {
+            return Err(Error::Download(format!(
+                "the archive is firmware {signed}, not {expected}, which is the release \
+                 this update is for; it was not installed"
+            )));
+        }
+
+        let mut child = self.spawn(&key)?;
 
         let stdin = child.stdin.take().ok_or_else(|| Error::UpdateTool {
             tool: "fwup",
@@ -201,7 +288,7 @@ impl Fwup {
         // Feeding fwup and reading its progress have to happen at once: fwup
         // consumes stdin as it writes, so waiting for the transfer to finish
         // before reading stdout deadlocks as soon as the pipe buffer fills.
-        let mut feeder = tokio::spawn(feed(response, stdin));
+        let mut feeder = tokio::spawn(feed(head, response, stdin, update.checksum.clone()));
         let collector = tokio::spawn(collect(stderr));
 
         let mut lines = BufReader::new(stdout).lines();
@@ -245,6 +332,18 @@ impl Fwup {
             // answer nobody needs.
             match tokio::time::timeout(TRANSFER_GRACE, &mut feeder).await {
                 Ok(Ok(Err(e @ Error::Download(_)))) => return Err(e),
+                // The checksum did not match and the tail was kept back, which
+                // is why fwup failed. Not a claim that the slot is untouched:
+                // an archive laid out to get past the hold-back can bring fwup
+                // to `on-finish` before it fails, depending on timing. The uuid
+                // check is what makes that the release this update was for.
+                Ok(Ok(Ok(transferred))) if transferred.withheld => {
+                    return Err(mismatch(
+                        update.checksum.as_deref().unwrap_or_default(),
+                        &transferred.digest,
+                        "the end of the archive was withheld from fwup, which failed",
+                    ));
+                }
                 Ok(_) => {}
                 Err(_) => feeder.abort(),
             }
@@ -277,15 +376,20 @@ impl Fwup {
             message: format!("the transfer task failed: {e}"),
         })??;
 
-        // Checked after the fact on purpose. fwup has already refused a corrupt
-        // archive by here, so reaching this and failing means something subtler:
-        // the bytes were right for fwup and wrong for what NervesHub recorded.
+        // fwup finished the task, `on-finish` included, so a checksum that
+        // does not match here was not known in time: the archive was laid out
+        // so that fwup reached its central directory before the held-back tail,
+        // or fwup closed its stdin early. Either way the new slot may already
+        // be the one the device boots next. The install is reported as failed
+        // and the agent does not reboot into it.
         if let Some(expected) = update.checksum.as_deref() {
             if !expected.eq_ignore_ascii_case(&transferred.digest) {
-                return Err(Error::Download(format!(
-                    "fwup accepted the archive but its checksum was {}, not {expected}",
-                    transferred.digest
-                )));
+                return Err(mismatch(
+                    expected,
+                    &transferred.digest,
+                    "fwup finished the update before the checksum was known, so the new \
+                     slot may be the one the device boots next",
+                ));
             }
         }
 
@@ -302,7 +406,92 @@ impl Fwup {
         })
     }
 
-    fn spawn(&self) -> Result<tokio::process::Child, Error> {
+    /// The uuid in the archive's signed metadata, and the bytes read to find it.
+    ///
+    /// `fwup -m` verifies `meta.conf` against `public_key` and prints it, from
+    /// the start of the archive alone. Reading stops when fwup stops reading, or
+    /// at [`MAX_HEAD`]. A bad signature or a missing uuid is an error carrying
+    /// fwup's stderr.
+    async fn signed_uuid(
+        &self,
+        response: &mut crate::http::Response,
+        public_key: &str,
+    ) -> Result<(Vec<u8>, String), Error> {
+        let mut child = tokio::process::Command::new(&self.config.binary)
+            .arg("-m")
+            .arg("--public-key")
+            .arg(public_key)
+            .arg("-i")
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| Error::UpdateTool {
+                tool: "fwup",
+                message: format!("running {}: {e}", self.config.binary.display()),
+            })?;
+
+        let mut stdin = child.stdin.take().ok_or_else(|| Error::UpdateTool {
+            tool: "fwup",
+            message: "fwup produced no stdin".into(),
+        })?;
+
+        let mut head = Vec::new();
+
+        while head.len() < MAX_HEAD {
+            let Some(chunk) = response.chunk().await? else {
+                break;
+            };
+
+            head.extend_from_slice(&chunk);
+
+            // A broken pipe is fwup done with the metadata and reading no more.
+            match stdin.write_all(&chunk).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => break,
+                Err(e) => {
+                    return Err(Error::UpdateTool {
+                        tool: "fwup",
+                        message: format!("writing to fwup -m: {e}"),
+                    })
+                }
+            }
+        }
+
+        drop(stdin);
+
+        let output = child.wait_with_output().await?;
+        let said = String::from_utf8_lossy(&output.stdout);
+
+        let uuid = said
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("meta-uuid="))
+            .map(|uuid| uuid.trim_matches('"').to_string());
+
+        match uuid {
+            Some(uuid) if output.status.success() && !uuid.is_empty() => Ok((head, uuid)),
+            _ => {
+                let complaint = String::from_utf8_lossy(&output.stderr);
+                let complaint = complaint.trim();
+
+                Err(Error::UpdateTool {
+                    tool: "fwup",
+                    message: format!(
+                        "reading the archive's signed metadata: {}",
+                        if complaint.is_empty() {
+                            "fwup found no uuid in it"
+                        } else {
+                            complaint
+                        }
+                    ),
+                })
+            }
+        }
+    }
+
+    fn spawn(&self, public_key: &str) -> Result<tokio::process::Child, Error> {
         let mut command = tokio::process::Command::new(&self.config.binary);
 
         command
@@ -319,11 +508,10 @@ impl Fwup {
             .arg("-n")
             // The agent has no idea what else is mounted and no business
             // unmounting it. On a device the target slot is not mounted anyway.
-            .arg("--no-unmount");
-
-        if let Some(key) = &self.config.public_key {
-            command.arg("--public-key").arg(key);
-        }
+            .arg("--no-unmount")
+            // fwup checks the signature before it writes anything.
+            .arg("--public-key")
+            .arg(public_key);
 
         command.args(&self.config.extra_args);
 
@@ -343,35 +531,123 @@ impl Fwup {
 struct Transferred {
     bytes: u64,
     digest: String,
+    /// The checksum did not match and the held-back tail was not sent.
+    withheld: bool,
 }
 
+/// A checksum that did not match, and what that meant for the device.
+fn mismatch(expected: &str, digest: &str, consequence: &str) -> Error {
+    Error::Download(format!(
+        "checksum mismatch: expected {expected}, got {digest}; {consequence}"
+    ))
+}
+
+/// How much of an archive's start is read, at most, to find its signed metadata.
+///
+/// `meta.conf` is the second entry in the archive, after its signature, and is
+/// a few kilobytes even for a system with many tasks. fwup stops reading once
+/// it has it, which in practice is about one pipe buffer in; this only bounds
+/// what an archive with no metadata where it should be can make the agent hold.
+const MAX_HEAD: usize = 1024 * 1024;
+
+/// How much of the archive's end is kept from fwup until the checksum is known.
+///
+/// fwup runs a task's `on-finish`, the step that makes the new slot the one to
+/// boot, when it reaches the zip's central directory. In an archive fwup made,
+/// that is the last thing in the file and about a hundred bytes per entry, so
+/// this covers several hundred entries. 22 bytes, the end record alone, was
+/// measured not to be enough.
+///
+/// A size, not a parse of the archive, and so only as good as the assumption
+/// that the tail is short. See the module docs for what that leaves open.
+const HELD_BACK: usize = 64 * 1024;
+
 /// Stream the response body into fwup, hashing on the way past.
+///
+/// The last [`HELD_BACK`] bytes are released only once the whole archive has
+/// been hashed and the digest matches `expected`. On a mismatch they are not
+/// released at all, and fwup fails on an archive that ends early.
 async fn feed(
+    head: Vec<u8>,
     mut response: crate::http::Response,
     mut stdin: tokio::process::ChildStdin,
+    expected: Option<String>,
 ) -> Result<Transferred, Error> {
     use sha2::{Digest, Sha256};
 
     let mut hasher = Sha256::new();
     let mut bytes = 0u64;
 
+    // What was read to identify the archive goes first, through the same
+    // hash and the same hold-back as the rest.
+    hasher.update(&head);
+    bytes += head.len() as u64;
+    let mut held = head;
+
+    // fwup exited early -- a bad signature, a full device, a task that matches
+    // nothing. The broken pipe is the symptom; the reason is on stderr, and the
+    // caller reports that instead of this.
+    let closed_early = |e: &std::io::Error, bytes: u64| {
+        let early = e.kind() == std::io::ErrorKind::BrokenPipe;
+
+        if early {
+            log::debug!("fwup closed its stdin after {bytes} bytes");
+        }
+
+        early
+    };
+
+    let failed = |e: std::io::Error| Error::UpdateTool {
+        tool: "fwup",
+        message: format!("writing to fwup: {e}"),
+    };
+
+    let mut open = true;
+
     while let Some(chunk) = response.chunk().await? {
         hasher.update(&chunk);
         bytes += chunk.len() as u64;
+        held.extend_from_slice(&chunk);
 
-        if let Err(e) = stdin.write_all(&chunk).await {
-            // fwup exited early — a bad signature, a full device, a task that
-            // matches nothing. The broken pipe is the symptom; the reason is on
-            // stderr, and the caller reports that instead of this.
-            if e.kind() == std::io::ErrorKind::BrokenPipe {
-                log::debug!("fwup closed its stdin after {bytes} bytes");
-                break;
+        if held.len() > HELD_BACK {
+            let release = held.len() - HELD_BACK;
+
+            if let Err(e) = stdin.write_all(&held[..release]).await {
+                if closed_early(&e, bytes) {
+                    open = false;
+                    break;
+                }
+
+                return Err(failed(e));
             }
 
-            return Err(Error::UpdateTool {
-                tool: "fwup",
-                message: format!("writing to fwup: {e}"),
-            });
+            held.drain(..release);
+        }
+    }
+
+    let digest = format!("{:X}", hasher.finalize());
+
+    if open {
+        if let Some(expected) = expected.as_deref() {
+            if !expected.eq_ignore_ascii_case(&digest) {
+                // Dropping stdin here ends the archive early. For an archive
+                // whose central directory was still being held, fwup fails
+                // on the truncation without reaching `on-finish`. Whether it
+                // did is for the caller to say, from how fwup exited.
+                drop(stdin);
+
+                return Ok(Transferred {
+                    bytes,
+                    digest,
+                    withheld: true,
+                });
+            }
+        }
+
+        match stdin.write_all(&held).await {
+            Ok(()) => {}
+            Err(e) if closed_early(&e, bytes) => {}
+            Err(e) => return Err(failed(e)),
         }
     }
 
@@ -382,7 +658,8 @@ async fn feed(
 
     Ok(Transferred {
         bytes,
-        digest: format!("{:X}", hasher.finalize()),
+        digest,
+        withheld: false,
     })
 }
 
@@ -852,6 +1129,25 @@ mod tests {
         // nothing to say. Reporting PendingValidation would have an operator
         // chasing a rollback that was never armed.
         assert_eq!(boot_state_from("fw_uuid=abc\n"), BootState::Unknown);
+    }
+
+    #[test]
+    fn a_blank_public_key_is_no_public_key() {
+        let with = |key: Option<&str>| FwupConfig {
+            device: PathBuf::from("/nonexistent/disk.img"),
+            task: "upgrade".into(),
+            binary: PathBuf::from("fwup"),
+            public_key: key.map(str::to_string),
+            extra_args: vec![],
+            allow_block_device: false,
+            confirm_command: None,
+            metadata: FwupMetadataSource::default(),
+        };
+
+        assert_eq!(public_key(&with(None)), None);
+        assert_eq!(public_key(&with(Some(""))), None);
+        assert_eq!(public_key(&with(Some("  \n"))), None);
+        assert_eq!(public_key(&with(Some(" abc=\n"))), Some("abc="));
     }
 
     #[test]
