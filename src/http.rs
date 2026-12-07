@@ -319,9 +319,8 @@ impl Response {
                 }
             };
 
-            // The stall timeout stops a server that goes quiet. This stops
-            // one that does not: the body is held in memory, and nothing the
-            // agent asks for as JSON is more than a few hundred bytes.
+            // The body is held in memory, and nothing the agent asks for as
+            // JSON is more than a few hundred bytes.
             if body.len() + chunk.len() > MAX_JSON_BYTES {
                 return Err(Error::Download(format!(
                     "{} answered with more than {MAX_JSON_BYTES} bytes of JSON",
