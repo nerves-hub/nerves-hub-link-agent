@@ -594,7 +594,7 @@ fn default_firmware_file() -> PathBuf {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Ipc {
-    /// Where applications connect. Deleted and recreated at startup.
+    /// Where applications connect. Replaced at startup.
     #[serde(default = "default_socket")]
     pub socket: PathBuf,
     /// Group that owns the socket, by name or by number. With `mode`, this is
