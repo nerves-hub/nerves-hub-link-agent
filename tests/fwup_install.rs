@@ -185,15 +185,15 @@ async fn a_large_archive_that_fails_its_checksum_is_written_but_not_activated() 
     assert_eq!(live_slot(&disk), ROOTFS_A_LBA);
 }
 
-/// The limit of the hold-back, pinned down. A zip comment as long as the format
-/// allows puts the central directory outside the held-back tail, so fwup
-/// finishes, `on-finish` included, before the digest is known. The signature
-/// still holds: this archive is signed with the fleet's key. What the agent
-/// owes the operator is the truth, that the new slot may now be the one the
-/// device boots next, and not a claim that the tail was withheld.
+/// The limit of the hold-back. A zip comment as long as the format allows puts
+/// the central directory outside the held-back tail, and whether fwup then
+/// reaches `on-finish` before it sees the archive end early is a matter of
+/// timing. So this checks what holds either way: the install is reported as a
+/// failed checksum, and if a slot was made active it holds the release the
+/// update was for, because the archive's signed uuid had to be that release's.
 #[tokio::test]
 #[ignore = "needs fwup; run in the container"]
-async fn a_padded_archive_that_fails_its_checksum_is_reported_as_possibly_active() {
+async fn a_padded_archive_that_fails_its_checksum_is_reported_and_is_the_right_release() {
     let work = scratch("checksum-padded");
 
     let keys = keys(&work, "fleet");
@@ -215,10 +215,89 @@ async fn a_padded_archive_that_fails_its_checksum_is_reported_as_possibly_active
         .expect_err("a wrong checksum should not be reported as success");
 
     assert!(
-        error.to_string().contains("before the checksum was known"),
-        "the error should not claim the tail was withheld: {error}"
+        error.to_string().contains("checksum mismatch"),
+        "unhelpful error: {error}"
     );
-    assert_eq!(live_slot(&disk), ROOTFS_B_LBA, "fwup finished, as expected");
+
+    if live_slot(&disk) == ROOTFS_B_LBA {
+        assert_eq!(slot_contents(&disk, ROOTFS_B_LBA), "rootfs version 2");
+    } else {
+        assert_eq!(live_slot(&disk), ROOTFS_A_LBA);
+    }
+}
+
+/// The downgrade the signature alone does not stop. An older release the fleet
+/// signed, padded so the checksum cannot be known in time, served where the
+/// update NervesHub sent is for a newer one. Its signed uuid is not that
+/// release's, so fwup is never given it to install.
+#[tokio::test]
+#[ignore = "needs fwup; run in the container"]
+async fn an_older_signed_release_is_refused_before_fwup_installs_it() {
+    let work = scratch("older-release");
+
+    let keys = keys(&work, "fleet");
+    let v1 = build_archive(&work, &keys, "1", "0.1.0");
+    let v2 = build_archive(&work, &keys, "2", "0.2.0");
+    let v3 = build_archive(&work, &keys, "3", "0.3.0");
+
+    // Running 0.2.0, about to be told to take 0.3.0.
+    let disk = work.join("disk.img");
+    factory_write(&disk, &v2);
+
+    let old = pad_with_comment(&v1);
+    let (url, _server) = serve(&old).await;
+    let mut fwup = tool(&disk, Some(&keys.public));
+
+    let error = fwup
+        .install_async(
+            &update(&url, &std::fs::read(&v3).unwrap()),
+            &Client::with_native_roots().unwrap(),
+            |_, _| {},
+        )
+        .await
+        .expect_err("an older release was installed in place of the one sent");
+
+    assert!(
+        error
+            .to_string()
+            .contains(&uuid_of(&std::fs::read(&v1).unwrap())),
+        "the error should name what the archive was: {error}"
+    );
+    assert_eq!(live_slot(&disk), ROOTFS_A_LBA);
+    assert_ne!(slot_contents(&disk, ROOTFS_B_LBA), "rootfs version 1");
+}
+
+/// Without a uuid there is nothing to match the archive to.
+#[tokio::test]
+#[ignore = "needs fwup; run in the container"]
+async fn an_update_that_names_no_uuid_is_refused() {
+    let work = scratch("no-uuid");
+
+    let keys = keys(&work, "fleet");
+    let v1 = build_archive(&work, &keys, "1", "0.1.0");
+    let v2 = build_archive(&work, &keys, "2", "0.2.0");
+
+    let disk = work.join("disk.img");
+    factory_write(&disk, &v1);
+
+    let mut fwup = tool(&disk, Some(&keys.public));
+
+    let mut payload = update(
+        "http://127.0.0.1:1/firmware.fw",
+        &std::fs::read(&v2).unwrap(),
+    );
+    payload.firmware_meta.as_mut().unwrap().uuid = None;
+
+    let error = fwup
+        .install_async(&payload, &Client::with_native_roots().unwrap(), |_, _| {})
+        .await
+        .expect_err("an update with no uuid was installed");
+
+    assert!(
+        error.to_string().contains("no firmware uuid"),
+        "got: {error}"
+    );
+    assert_eq!(live_slot(&disk), ROOTFS_A_LBA);
 }
 
 #[tokio::test]
@@ -524,6 +603,7 @@ fn tool(disk: &Path, public_key: Option<&str>) -> Fwup {
     .expect("fwup should be available")
 }
 
+/// The update NervesHub would send for `contents`: its uuid and its checksum.
 fn update(url: &str, contents: &[u8]) -> UpdatePayload {
     use sha2::{Digest, Sha256};
 
@@ -531,7 +611,7 @@ fn update(url: &str, contents: &[u8]) -> UpdatePayload {
         update_available: true,
         firmware_url: Some(url.to_string()),
         firmware_meta: Some(FirmwareMeta {
-            uuid: Some("test-uuid".into()),
+            uuid: Some(uuid_of(contents)),
             version: Some("0.2.0".into()),
             product: Some("test-product".into()),
             platform: Some("test".into()),
@@ -542,6 +622,29 @@ fn update(url: &str, contents: &[u8]) -> UpdatePayload {
         deployment_id: None,
         update_id: None,
     }
+}
+
+/// The uuid in an archive's metadata, as NervesHub reads it at upload.
+fn uuid_of(contents: &[u8]) -> String {
+    use std::io::Write;
+
+    let mut child = Command::new("fwup")
+        .args(["-m", "-i", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("fwup should be on PATH");
+
+    // fwup stops reading once it has the metadata, so a broken pipe is fine.
+    let _ = child.stdin.take().unwrap().write_all(contents);
+    let output = child.wait_with_output().unwrap();
+
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("meta-uuid="))
+        .map(|uuid| uuid.trim_matches('"').to_string())
+        .expect("the archive has a uuid")
 }
 
 /// Which slot the MBR names as partition 0 — the live one.

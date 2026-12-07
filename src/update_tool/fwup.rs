@@ -37,10 +37,21 @@
 //! central directory, which a maximum-length zip comment is enough for, is
 //! activated before the digest is known. Being certain would mean hashing the
 //! whole archive before fwup saw any of it, which is the staging this tool
-//! exists to avoid. Against a firmware source that is hostile and not merely
-//! unreliable, the control is the signature, which is why `public_key` is
-//! required: an archive built to get past the checksum still has to be signed
-//! with the fleet's key.
+//! exists to avoid.
+//!
+//! Against a firmware source that is hostile and not merely unreliable, the
+//! control is the signature, and the signature alone is not enough. It covers
+//! `meta.conf`, not the zip around it, so any release the fleet ever signed,
+//! padded at the end, would pass it and get past the checksum: a downgrade to
+//! whatever that release got wrong. So before fwup is given anything to
+//! install, it reads the archive's signed metadata off the start of the stream
+//! (`fwup -m`, checked against `public_key`), and the uuid in it has to be the
+//! one NervesHub sent. An archive that gets past the checksum is then at worst
+//! the release the update was for, with something appended.
+//!
+//! The uuid is read by fwup and not by the agent. The install is fed the same
+//! bytes and reads them with the same code, so the check and the install cannot
+//! disagree about which release an archive is.
 //!
 //! # Deltas
 //!
@@ -48,6 +59,10 @@
 //! exactly like a full one, gated server-side on the fwup version this device
 //! reports at join. So the only obligation to deltas is to report that version
 //! honestly.
+//!
+//! A delta passes the uuid check like a full archive. NervesHub makes one by
+//! copying the target release's archive and replacing only the data files that
+//! changed, so its signed `meta.conf`, and the uuid in it, are the target's.
 
 use std::process::Stdio;
 
@@ -219,13 +234,36 @@ impl Fwup {
             .clone()
             .ok_or_else(|| Error::Download("update has no firmware metadata".into()))?;
 
-        let response = client.get(url).await?;
+        // What the archive's signed metadata has to say it is. Without it a
+        // correctly signed archive of any release the fleet has ever had would
+        // do, an older one included.
+        let expected = meta.uuid.clone().ok_or_else(|| {
+            Error::Download(
+                "the update names no firmware uuid, so the archive cannot be matched to it".into(),
+            )
+        })?;
+
+        let mut response = client.get(url).await?;
 
         if !response.is_success() {
             return Err(Error::Download(format!(
                 "{} returned {}",
                 crate::http::redact(url),
                 response.status()
+            )));
+        }
+
+        // Before fwup is given anything to install. fwup reads the archive's
+        // signed metadata off the start of the stream and checks it against
+        // the key; the uuid in it is the release the archive is. A checksum
+        // can be got past by an archive laid out for it, see the module docs,
+        // and this is what limits that to the release NervesHub sent.
+        let (head, signed) = self.signed_uuid(&mut response, &key).await?;
+
+        if !signed.eq_ignore_ascii_case(&expected) {
+            return Err(Error::Download(format!(
+                "the archive is firmware {signed}, not {expected}, which is the release \
+                 this update is for; it was not installed"
             )));
         }
 
@@ -249,7 +287,7 @@ impl Fwup {
         // Feeding fwup and reading its progress have to happen at once: fwup
         // consumes stdin as it writes, so waiting for the transfer to finish
         // before reading stdout deadlocks as soon as the pipe buffer fills.
-        let mut feeder = tokio::spawn(feed(response, stdin, update.checksum.clone()));
+        let mut feeder = tokio::spawn(feed(head, response, stdin, update.checksum.clone()));
         let collector = tokio::spawn(collect(stderr));
 
         let mut lines = BufReader::new(stdout).lines();
@@ -294,12 +332,15 @@ impl Fwup {
             match tokio::time::timeout(TRANSFER_GRACE, &mut feeder).await {
                 Ok(Ok(Err(e @ Error::Download(_)))) => return Err(e),
                 // The checksum did not match and the tail was kept back, which
-                // is why fwup failed: the reason, and the one that is safe.
+                // is why fwup failed. Not a claim that the slot is untouched:
+                // an archive laid out to get past the hold-back can bring fwup
+                // to `on-finish` before it fails, depending on timing. The uuid
+                // check is what makes that the release this update was for.
                 Ok(Ok(Ok(transferred))) if transferred.withheld => {
                     return Err(mismatch(
                         update.checksum.as_deref().unwrap_or_default(),
                         &transferred.digest,
-                        "the end of the archive was withheld, so fwup did not finish the update",
+                        "the end of the archive was withheld from fwup, which failed",
                     ));
                 }
                 Ok(_) => {}
@@ -365,6 +406,85 @@ impl Fwup {
         })
     }
 
+    /// The uuid in the archive's signed metadata, and the bytes read to find it.
+    ///
+    /// fwup reads it, not the agent: `fwup -m` verifies `meta.conf` against
+    /// `public_key` and prints it, from the start of the archive alone. The
+    /// install is then fed the same bytes and parses them with the same code,
+    /// so the two cannot disagree about what the archive is. Reading stops when
+    /// fwup has what it needs and stops reading, or at [`MAX_HEAD`].
+    async fn signed_uuid(
+        &self,
+        response: &mut crate::http::Response,
+        public_key: &str,
+    ) -> Result<(Vec<u8>, String), Error> {
+        let mut child = tokio::process::Command::new(&self.config.binary)
+            .arg("-m")
+            .arg("--public-key")
+            .arg(public_key)
+            .arg("-i")
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| Error::UpdateTool {
+                tool: "fwup",
+                message: format!("running {}: {e}", self.config.binary.display()),
+            })?;
+
+        let mut stdin = child.stdin.take().ok_or_else(|| Error::UpdateTool {
+            tool: "fwup",
+            message: "fwup produced no stdin".into(),
+        })?;
+
+        let mut head = Vec::new();
+
+        while head.len() < MAX_HEAD {
+            let Some(chunk) = response.chunk().await? else {
+                break;
+            };
+
+            head.extend_from_slice(&chunk);
+
+            // A broken pipe is fwup done with the metadata and reading no more.
+            if stdin.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+
+        drop(stdin);
+
+        let output = child.wait_with_output().await?;
+        let said = String::from_utf8_lossy(&output.stdout);
+
+        let uuid = said
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("meta-uuid="))
+            .map(|uuid| uuid.trim_matches('"').to_string());
+
+        match uuid {
+            Some(uuid) if output.status.success() && !uuid.is_empty() => Ok((head, uuid)),
+            _ => {
+                let complaint = String::from_utf8_lossy(&output.stderr);
+                let complaint = complaint.trim();
+
+                Err(Error::UpdateTool {
+                    tool: "fwup",
+                    message: format!(
+                        "reading the archive's signed metadata: {}",
+                        if complaint.is_empty() {
+                            "fwup found no uuid in it"
+                        } else {
+                            complaint
+                        }
+                    ),
+                })
+            }
+        }
+    }
+
     fn spawn(&self, public_key: &str) -> Result<tokio::process::Child, Error> {
         let mut command = tokio::process::Command::new(&self.config.binary);
 
@@ -416,6 +536,14 @@ fn mismatch(expected: &str, digest: &str, consequence: &str) -> Error {
     ))
 }
 
+/// The most of an archive's start read to find its signed metadata.
+///
+/// `meta.conf` is the second entry in the archive, after its signature, and is
+/// a few kilobytes even for a system with many tasks. fwup stops reading once
+/// it has it, which in practice is about one pipe buffer in; this only bounds
+/// what an archive with no metadata where it should be can make the agent hold.
+const MAX_HEAD: usize = 1024 * 1024;
+
 /// How much of the archive's end is kept from fwup until the checksum is known.
 ///
 /// fwup runs a task's `on-finish`, the step that makes the new slot the one to
@@ -434,6 +562,7 @@ const HELD_BACK: usize = 64 * 1024;
 /// been hashed and the digest matches `expected`. On a mismatch they are not
 /// released at all, and fwup fails on an archive that ends early.
 async fn feed(
+    head: Vec<u8>,
     mut response: crate::http::Response,
     mut stdin: tokio::process::ChildStdin,
     expected: Option<String>,
@@ -443,6 +572,12 @@ async fn feed(
     let mut hasher = Sha256::new();
     let mut bytes = 0u64;
     let mut held: Vec<u8> = Vec::with_capacity(HELD_BACK * 2);
+
+    // What was read to identify the archive goes first, through the same
+    // hash and the same hold-back as the rest.
+    hasher.update(&head);
+    bytes += head.len() as u64;
+    held.extend_from_slice(&head);
 
     // fwup exited early -- a bad signature, a full device, a task that matches
     // nothing. The broken pipe is the symptom; the reason is on stderr, and the
