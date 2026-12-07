@@ -137,9 +137,12 @@ impl Transport {
                 Some(Ok(WsMessage::Text(raw))) => {
                     log::trace!("<- {raw}");
 
-                    return Message::decode(&raw)
-                        .map(Some)
-                        .map_err(|e| Error::Connection(format!("decoding {raw}: {e}")));
+                    // The frame itself is not in the error. It ends up in the
+                    // log at `warn`, and a frame can carry a presigned
+                    // firmware URL or a support script.
+                    return Message::decode(&raw).map(Some).map_err(|e| {
+                        Error::Connection(format!("decoding a {} byte frame: {e}", raw.len()))
+                    });
                 }
 
                 Some(Ok(_)) => continue,
@@ -148,34 +151,6 @@ impl Transport {
             }
         }
     }
-}
-
-/// The PEM certificates in `ca_certificate`, if one is configured.
-///
-/// Shared with the HTTP client that downloads firmware. The socket and the
-/// download are two different connections to the same deployment, and trusting
-/// one without the other is not a safer device, only one that fails later and
-/// less obviously.
-pub fn extra_root_certificates(config: &Config) -> Result<Vec<Vec<u8>>, Error> {
-    let Some(path) = &config.server.ca_certificate else {
-        return Ok(Vec::new());
-    };
-
-    let pem = std::fs::read(path)
-        .map_err(|e| Error::Connection(format!("reading {}: {e}", path.display())))?;
-
-    let certificates = rustls_pemfile::certs(&mut pem.as_slice())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| Error::Connection(format!("parsing {}: {e}", path.display())))?;
-
-    if certificates.is_empty() {
-        return Err(Error::Connection(format!(
-            "{} contains no certificates",
-            path.display()
-        )));
-    }
-
-    Ok(certificates.into_iter().map(|c| c.to_vec()).collect())
 }
 
 fn tls_connector(config: &Config) -> Result<Option<Connector>, Error> {
