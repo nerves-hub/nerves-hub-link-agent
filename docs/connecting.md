@@ -165,8 +165,9 @@ that generates URLs pointing at `localhost` hands the device an address that is
 correct for the server and useless for the device.
 
 The agent verifies the SHA-256 of what it downloaded before handing it to the
-update tool. For fwup, also set `public_key` — NervesHub checked the archive's
-signature at upload, which says nothing about the bytes that arrived here.
+update tool. For fwup, `public_key` is required as well: NervesHub checked the
+archive's signature at upload, which says nothing about the bytes that arrived
+here, and an agent with no key refuses every update.
 
 ### When a download stalls
 

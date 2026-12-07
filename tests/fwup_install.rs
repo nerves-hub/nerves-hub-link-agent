@@ -10,6 +10,9 @@
 //! What it checks is the seam the unit tests cannot reach: that the archive
 //! streams into fwup's stdin without deadlocking, that `-n` progress comes back
 //! as percentages, and that the slot fwup chose is the one that changed.
+//!
+//! Every archive is signed and the tool is given the matching public key, as on
+//! a device: the agent refuses to install without one.
 
 // The whole file drives `Fwup`, which only exists when the feature does.
 // Without this, `--features rauc` fails to build its test targets on a
@@ -34,8 +37,9 @@ const ROOTFS_B_LBA: u32 = 4096;
 async fn an_update_streams_into_fwup_and_lands_in_the_free_slot() {
     let work = scratch("stream");
 
-    let v1 = build_archive(&work, "1", "0.1.0");
-    let v2 = build_archive(&work, "2", "0.2.0");
+    let keys = keys(&work, "fleet");
+    let v1 = build_archive(&work, &keys, "1", "0.1.0");
+    let v2 = build_archive(&work, &keys, "2", "0.2.0");
 
     let disk = work.join("disk.img");
     factory_write(&disk, &v1);
@@ -44,7 +48,7 @@ async fn an_update_streams_into_fwup_and_lands_in_the_free_slot() {
     assert_eq!(slot_contents(&disk, ROOTFS_A_LBA), "rootfs version 1");
 
     let (url, _server) = serve(&v2).await;
-    let mut fwup = tool(&disk);
+    let mut fwup = tool(&disk, Some(&keys.public));
 
     let reports = Arc::new(Mutex::new(Vec::new()));
     let collected = Arc::clone(&reports);
@@ -99,14 +103,15 @@ async fn an_update_streams_into_fwup_and_lands_in_the_free_slot() {
 async fn a_checksum_that_does_not_match_is_reported() {
     let work = scratch("checksum");
 
-    let v1 = build_archive(&work, "1", "0.1.0");
-    let v2 = build_archive(&work, "2", "0.2.0");
+    let keys = keys(&work, "fleet");
+    let v1 = build_archive(&work, &keys, "1", "0.1.0");
+    let v2 = build_archive(&work, &keys, "2", "0.2.0");
 
     let disk = work.join("disk.img");
     factory_write(&disk, &v1);
 
     let (url, _server) = serve(&v2).await;
-    let mut fwup = tool(&disk);
+    let mut fwup = tool(&disk, Some(&keys.public));
 
     let mut payload = update(&url, &std::fs::read(&v2).unwrap());
     payload.checksum = Some("0".repeat(64));
@@ -142,8 +147,9 @@ async fn a_checksum_that_does_not_match_is_reported() {
 async fn a_large_archive_that_fails_its_checksum_is_written_but_not_activated() {
     let work = scratch("checksum-large");
 
-    let v1 = build_archive(&work, "1", "0.1.0");
-    let v2 = build_incompressible_archive(&work, "2", "0.2.0");
+    let keys = keys(&work, "fleet");
+    let v1 = build_archive(&work, &keys, "1", "0.1.0");
+    let v2 = build_incompressible_archive(&work, &keys, "2", "0.2.0");
 
     assert!(
         std::fs::metadata(&v2).unwrap().len() > 512 * 1024,
@@ -154,7 +160,7 @@ async fn a_large_archive_that_fails_its_checksum_is_written_but_not_activated() 
     factory_write(&disk, &v1);
 
     let (url, _server) = serve(&v2).await;
-    let mut fwup = tool(&disk);
+    let mut fwup = tool(&disk, Some(&keys.public));
 
     let mut payload = update(&url, &std::fs::read(&v2).unwrap());
     payload.checksum = Some("0".repeat(64));
@@ -180,8 +186,9 @@ async fn a_large_archive_that_fails_its_checksum_is_written_but_not_activated() 
 async fn a_truncated_archive_fails_without_disturbing_the_running_slot() {
     let work = scratch("truncated");
 
-    let v1 = build_archive(&work, "1", "0.1.0");
-    let v2 = build_archive(&work, "2", "0.2.0");
+    let keys = keys(&work, "fleet");
+    let v1 = build_archive(&work, &keys, "1", "0.1.0");
+    let v2 = build_archive(&work, &keys, "2", "0.2.0");
 
     let disk = work.join("disk.img");
     factory_write(&disk, &v1);
@@ -193,7 +200,7 @@ async fn a_truncated_archive_fails_without_disturbing_the_running_slot() {
     std::fs::write(&truncated, half).unwrap();
 
     let (url, _server) = serve(&truncated).await;
-    let mut fwup = tool(&disk);
+    let mut fwup = tool(&disk, Some(&keys.public));
 
     let error = fwup
         .install_async(
@@ -219,15 +226,16 @@ async fn a_truncated_archive_fails_without_disturbing_the_running_slot() {
 async fn a_stalled_download_fails_as_a_stall() {
     let work = scratch("stalled");
 
-    let v1 = build_archive(&work, "1", "0.1.0");
-    let v2 = build_archive(&work, "2", "0.2.0");
+    let keys = keys(&work, "fleet");
+    let v1 = build_archive(&work, &keys, "1", "0.1.0");
+    let v2 = build_archive(&work, &keys, "2", "0.2.0");
 
     let disk = work.join("disk.img");
     factory_write(&disk, &v1);
 
     let whole = std::fs::read(&v2).unwrap();
     let (url, _server) = serve_then_stall(&whole, whole.len() / 2).await;
-    let mut fwup = tool(&disk);
+    let mut fwup = tool(&disk, Some(&keys.public));
 
     let client = Client::with_native_roots_and_timeouts(Timeouts {
         connect: Duration::from_secs(5),
@@ -252,6 +260,75 @@ async fn a_stalled_download_fails_as_a_stall() {
     assert_eq!(slot_contents(&disk, ROOTFS_A_LBA), "rootfs version 1");
 }
 
+/// With no key there is nothing to check a signature against, so nothing is
+/// fetched. The URL points at a port nothing listens on: had the agent tried
+/// to download, the error would be a refused connection.
+#[tokio::test]
+#[ignore = "needs fwup; run in the container"]
+async fn with_no_public_key_nothing_is_downloaded_or_written() {
+    let work = scratch("no-key");
+
+    let keys = keys(&work, "fleet");
+    let v1 = build_archive(&work, &keys, "1", "0.1.0");
+    let v2 = build_archive(&work, &keys, "2", "0.2.0");
+
+    let disk = work.join("disk.img");
+    factory_write(&disk, &v1);
+
+    let mut fwup = tool(&disk, None);
+
+    let error = fwup
+        .install_async(
+            &update(
+                "http://127.0.0.1:1/firmware.fw",
+                &std::fs::read(&v2).unwrap(),
+            ),
+            &Client::with_native_roots().unwrap(),
+            |_, _| {},
+        )
+        .await
+        .expect_err("an update was installed with no key to verify it");
+
+    assert!(
+        matches!(&error, Error::UpdateTool { message, .. } if message.contains("public_key")),
+        "got: {error}"
+    );
+    assert_eq!(live_slot(&disk), ROOTFS_A_LBA);
+    assert_ne!(slot_contents(&disk, ROOTFS_B_LBA), "rootfs version 2");
+}
+
+/// The case the checksum cannot cover: an archive whose checksum matches,
+/// because whoever made it also chose what NervesHub was told, but which was
+/// not signed with the fleet's key.
+#[tokio::test]
+#[ignore = "needs fwup; run in the container"]
+async fn an_archive_signed_with_another_key_is_refused() {
+    let work = scratch("wrong-key");
+
+    let fleet = keys(&work, "fleet");
+    let other = keys(&work, "other");
+
+    let v1 = build_archive(&work, &fleet, "1", "0.1.0");
+    let v2 = build_archive(&work, &other, "2", "0.2.0");
+
+    let disk = work.join("disk.img");
+    factory_write(&disk, &v1);
+
+    let (url, _server) = serve(&v2).await;
+    let mut fwup = tool(&disk, Some(&fleet.public));
+
+    fwup.install_async(
+        &update(&url, &std::fs::read(&v2).unwrap()),
+        &Client::with_native_roots().unwrap(),
+        |_, _| {},
+    )
+    .await
+    .expect_err("an archive signed with another key was installed");
+
+    assert_eq!(live_slot(&disk), ROOTFS_A_LBA);
+    assert_ne!(slot_contents(&disk, ROOTFS_B_LBA), "rootfs version 2");
+}
+
 // ---------------------------------------------------------------------------
 
 fn scratch(name: &str) -> PathBuf {
@@ -269,7 +346,7 @@ fn conf_path() -> PathBuf {
 
 /// Build a .fw whose rootfs payload says which version it is, so a test can
 /// read a slot back and know what landed there.
-fn build_archive(work: &Path, marker: &str, version: &str) -> PathBuf {
+fn build_archive(work: &Path, keys: &Keys, marker: &str, version: &str) -> PathBuf {
     let rootfs = work.join(format!("rootfs-{marker}.bin"));
     std::fs::write(&rootfs, format!("rootfs version {marker}\n")).unwrap();
 
@@ -280,15 +357,17 @@ fn build_archive(work: &Path, marker: &str, version: &str) -> PathBuf {
         .set_len(1024 * 1024)
         .unwrap();
 
-    package(work, &rootfs, marker, version)
+    package(work, keys, &rootfs, marker, version)
 }
 
-fn package(work: &Path, rootfs: &Path, marker: &str, version: &str) -> PathBuf {
+fn package(work: &Path, keys: &Keys, rootfs: &Path, marker: &str, version: &str) -> PathBuf {
     let out = work.join(format!("v{marker}.fw"));
 
     let status = Command::new("fwup")
         .args(["-c", "-f"])
         .arg(conf_path())
+        .arg("--private-key-file")
+        .arg(&keys.private)
         .arg("-o")
         .arg(&out)
         .env("ROOTFS_PATH", rootfs)
@@ -306,7 +385,7 @@ fn package(work: &Path, rootfs: &Path, marker: &str, version: &str) -> PathBuf {
 
 /// The same archive with a rootfs that does not compress, so the .fw is about
 /// as large as the rootfs.
-fn build_incompressible_archive(work: &Path, marker: &str, version: &str) -> PathBuf {
+fn build_incompressible_archive(work: &Path, keys: &Keys, marker: &str, version: &str) -> PathBuf {
     let rootfs = work.join(format!("rootfs-{marker}.bin"));
 
     // A fixed xorshift stream: nothing deflate can shorten, and the same
@@ -324,7 +403,7 @@ fn build_incompressible_archive(work: &Path, marker: &str, version: &str) -> Pat
     contents.truncate(1024 * 1024);
     std::fs::write(&rootfs, contents).unwrap();
 
-    package(work, &rootfs, marker, version)
+    package(work, keys, &rootfs, marker, version)
 }
 
 fn factory_write(disk: &Path, archive: &Path) {
@@ -341,12 +420,38 @@ fn factory_write(disk: &Path, archive: &Path) {
     assert!(status.success(), "factory write failed");
 }
 
-fn tool(disk: &Path) -> Fwup {
+/// A signing key pair made by fwup, as a fleet's would be.
+struct Keys {
+    /// The contents of the `.pub` file, which is what `public_key` holds.
+    public: String,
+    private: PathBuf,
+}
+
+fn keys(work: &Path, name: &str) -> Keys {
+    let prefix = work.join(name);
+
+    let status = Command::new("fwup")
+        .arg("-g")
+        .arg("-o")
+        .arg(&prefix)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .expect("fwup should be on PATH");
+
+    assert!(status.success(), "fwup -g failed");
+
+    Keys {
+        public: std::fs::read_to_string(prefix.with_extension("pub")).unwrap(),
+        private: prefix.with_extension("priv"),
+    }
+}
+
+fn tool(disk: &Path, public_key: Option<&str>) -> Fwup {
     Fwup::new(FwupConfig {
         device: disk.to_path_buf(),
         task: "upgrade".into(),
         binary: PathBuf::from("fwup"),
-        public_key: None,
+        public_key: public_key.map(str::to_string),
         extra_args: vec![],
         allow_block_device: false,
         confirm_command: None,
@@ -383,11 +488,13 @@ fn live_slot(disk: &Path) -> u32 {
     u32::from_le_bytes(raw[454..458].try_into().unwrap())
 }
 
+/// The first line of a slot, or nothing if the image does not reach it yet,
+/// which is how a slot nothing has written to looks in a sparse image.
 fn slot_contents(disk: &Path, lba: u32) -> String {
     let raw = std::fs::read(disk).unwrap();
     let start = lba as usize * 512;
 
-    String::from_utf8_lossy(&raw[start..start + 64])
+    String::from_utf8_lossy(raw.get(start..start + 64).unwrap_or_default())
         .lines()
         .next()
         .unwrap_or("")

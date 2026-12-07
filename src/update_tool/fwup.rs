@@ -13,12 +13,17 @@
 //! and because the write goes to the *inactive* slot, a failure leaves the
 //! running system exactly as it was.
 //!
+//! `public_key` is required. An agent without one still starts, connects and
+//! answers, so the device can be reached and its config fixed, but it refuses
+//! every update before downloading any of it. NervesHub checks the signature
+//! when the firmware is uploaded, which says nothing about the bytes that
+//! reach the device, and without a key on the device nothing else would.
+//!
 //! The agent also hashes the bytes it forwards and compares them with the
 //! checksum NervesHub sent. That is a weaker check than fwup's and it is not
 //! redundant: it distinguishes "the transfer went wrong" from "the archive is
 //! not what this device will accept", which are different problems with
-//! different fixes. And with no `public_key` configured it is the only check
-//! there is.
+//! different fixes.
 //!
 //! So it should come before the new slot is made active, which streaming
 //! makes awkward: the digest is not known until the last byte, and fwup has the
@@ -33,8 +38,9 @@
 //! activated before the digest is known. Being certain would mean hashing the
 //! whole archive before fwup saw any of it, which is the staging this tool
 //! exists to avoid. Against a firmware source that is hostile and not merely
-//! unreliable, the control is `public_key`: fwup checks that signature before
-//! it writes anything.
+//! unreliable, the control is the signature, which is why `public_key` is
+//! required: an archive built to get past the checksum still has to be signed
+//! with the fleet's key.
 //!
 //! # Deltas
 //!
@@ -56,6 +62,20 @@ use crate::{FirmwareMeta, Stage, UpdatePayload};
 /// failed first. One that did has already finished, and one that did not ends
 /// at its next write, so this only matters when the server has gone quiet.
 const TRANSFER_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What is wrong when there is no key to verify an archive with.
+const NO_PUBLIC_KEY: &str =
+    "no public_key is configured, so this device cannot verify a firmware signature";
+
+/// The key fwup verifies archives against, if one is configured. An empty or
+/// blank value counts as none: it is a key left out, not one that was set.
+fn public_key(config: &FwupConfig) -> Option<&str> {
+    config
+        .public_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+}
 
 pub struct Fwup {
     config: FwupConfig,
@@ -91,11 +111,11 @@ impl Fwup {
 
         let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
 
-        if config.public_key.is_none() {
-            log::warn!(
-                "fwup: no public_key configured — archives will be applied without \
-                 verifying their signature on this device"
-            );
+        // A warning and not a refusal to start: an agent that is running can
+        // still be reached, and its config fixed, by the same fleet tooling
+        // that would otherwise have to be replaced by a visit to the device.
+        if public_key(&config).is_none() {
+            log::warn!("fwup: {NO_PUBLIC_KEY}; every update will be refused until it is set");
         }
 
         log::info!("fwup {version} writing to {}", config.device.display());
@@ -179,6 +199,15 @@ impl Fwup {
         client: &crate::http::Client,
         mut progress: impl FnMut(Stage, u8),
     ) -> Result<Installed, Error> {
+        // Before anything is downloaded. An archive this device cannot verify
+        // is not installed, whatever else is true of it.
+        let key = public_key(&self.config)
+            .ok_or_else(|| Error::UpdateTool {
+                tool: "fwup",
+                message: format!("{NO_PUBLIC_KEY}, so the update was refused"),
+            })?
+            .to_string();
+
         let url = update
             .firmware_url
             .as_deref()
@@ -200,7 +229,7 @@ impl Fwup {
             )));
         }
 
-        let mut child = self.spawn()?;
+        let mut child = self.spawn(&key)?;
 
         let stdin = child.stdin.take().ok_or_else(|| Error::UpdateTool {
             tool: "fwup",
@@ -322,7 +351,7 @@ impl Fwup {
         })
     }
 
-    fn spawn(&self) -> Result<tokio::process::Child, Error> {
+    fn spawn(&self, public_key: &str) -> Result<tokio::process::Child, Error> {
         let mut command = tokio::process::Command::new(&self.config.binary);
 
         command
@@ -339,11 +368,10 @@ impl Fwup {
             .arg("-n")
             // The agent has no idea what else is mounted and no business
             // unmounting it. On a device the target slot is not mounted anyway.
-            .arg("--no-unmount");
-
-        if let Some(key) = &self.config.public_key {
-            command.arg("--public-key").arg(key);
-        }
+            .arg("--no-unmount")
+            // fwup checks the signature before it writes anything.
+            .arg("--public-key")
+            .arg(public_key);
 
         command.args(&self.config.extra_args);
 
@@ -932,6 +960,25 @@ mod tests {
         // nothing to say. Reporting PendingValidation would have an operator
         // chasing a rollback that was never armed.
         assert_eq!(boot_state_from("fw_uuid=abc\n"), BootState::Unknown);
+    }
+
+    #[test]
+    fn a_blank_public_key_is_no_public_key() {
+        let with = |key: Option<&str>| FwupConfig {
+            device: PathBuf::from("/nonexistent/disk.img"),
+            task: "upgrade".into(),
+            binary: PathBuf::from("fwup"),
+            public_key: key.map(str::to_string),
+            extra_args: vec![],
+            allow_block_device: false,
+            confirm_command: None,
+            metadata: FwupMetadataSource::default(),
+        };
+
+        assert_eq!(public_key(&with(None)), None);
+        assert_eq!(public_key(&with(Some(""))), None);
+        assert_eq!(public_key(&with(Some("  \n"))), None);
+        assert_eq!(public_key(&with(Some(" abc=\n"))), Some("abc="));
     }
 
     #[test]
