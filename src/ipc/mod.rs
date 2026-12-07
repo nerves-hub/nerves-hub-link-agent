@@ -619,7 +619,21 @@ mod bind_tests {
 
     #[test]
     fn a_group_is_found_by_name() {
-        assert_eq!(gid_of("root").unwrap(), 0);
+        // Group 0 is `root` on Linux and `wheel` on macOS and the BSDs.
+        let zero = std::fs::read_to_string("/etc/group")
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .find_map(|line| {
+                let mut fields = line.split(':');
+                let name = fields.next()?;
+                let gid = fields.nth(1)?;
+
+                (gid == "0").then(|| name.to_string())
+            })
+            .expect("/etc/group should name group 0");
+
+        assert_eq!(gid_of(&zero).unwrap(), 0);
         assert_eq!(gid_of("1234").unwrap(), 1234);
         assert!(gid_of("no-such-group-here").is_err());
     }
