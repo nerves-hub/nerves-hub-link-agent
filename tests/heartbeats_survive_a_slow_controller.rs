@@ -224,6 +224,15 @@ async fn heartbeats_go_out_while_the_controller_decides_on_a_reboot() {
         assert_eq!(asked.method, "reboot_request");
         assert_eq!(asked.update_id, Some(json!(UPDATE_ID)));
 
+        // The agent reports the install complete before it asks, but over the
+        // websocket rather than the IPC socket, so the question can get here
+        // first. The hold, and the heartbeats counted during it, start once
+        // the report is in.
+        collect_until(&mut seen, &mut log, "the install completed", |seen| {
+            matches!(seen, Seen::Status(1, status, Some(id), _) if status == "completed" && id == UPDATE_ID)
+        })
+        .await;
+
         let held_from = catch_up(&mut seen, &mut log);
         tokio::time::sleep(HOLD).await;
         asked.reply.answer(json!({ "action": "reboot" }));
@@ -237,15 +246,6 @@ async fn heartbeats_go_out_while_the_controller_decides_on_a_reboot() {
     })
     .await;
 
-    assert!(
-        log[..held_from].contains(&Seen::Status(
-            1,
-            "completed".into(),
-            Some(json!(UPDATE_ID)),
-            None
-        )),
-        "asked about the reboot before the install completed: {log:?}"
-    );
     assert_eq!(
         log.last(),
         Some(&Seen::Rebooting(1)),
