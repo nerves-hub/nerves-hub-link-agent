@@ -457,7 +457,8 @@ async fn tempdir(base: &std::path::Path) -> Result<std::path::PathBuf, std::io::
 /// put one of their own at the same name, with their own `script` in it, and
 /// the agent runs that by path. So `work_dir` must be owned by the agent or by
 /// root, and if anyone else may write to it, it must have the sticky bit,
-/// which leaves renaming an entry to the entry's owner.
+/// which leaves renaming an entry to the entry's owner. It must not be a
+/// symbolic link either, since a link's target can change after it is checked.
 #[cfg(unix)]
 async fn refuse_a_shared_base(base: &std::path::Path) -> Result<(), std::io::Error> {
     use std::os::unix::fs::MetadataExt;
@@ -472,7 +473,13 @@ async fn refuse_a_shared_base(base: &std::path::Path) -> Result<(), std::io::Err
         ))
     };
 
-    let metadata = tokio::fs::metadata(base).await?;
+    // lstat, not stat: a symbolic link at `base` belongs to whoever made it,
+    // and they can point it elsewhere after its target has been checked.
+    let metadata = tokio::fs::symlink_metadata(base).await?;
+
+    if metadata.file_type().is_symlink() {
+        return shared("is a symbolic link, which can be pointed elsewhere".into());
+    }
 
     // The uid the agent runs as, and not read back from anything under
     // `base`, which whoever owns `base` could have swapped in the meantime.
@@ -765,6 +772,29 @@ mod tests {
         tempdir(base.path())
             .await
             .expect("a shared work_dir with the sticky bit, like /tmp, is fine");
+    }
+
+    /// A link's target is checked, then the link is pointed somewhere else.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_work_dir_that_is_a_symlink_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        let link = root.path().join("link");
+
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let error = tempdir(&link)
+            .await
+            .expect_err("a symlinked work_dir should be refused");
+
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+
+        tempdir(&real)
+            .await
+            .expect("the directory it points at is fine named directly");
     }
 
     /// Killing the shell alone leaves everything it started running, with

@@ -23,8 +23,10 @@ max_output_bytes = 65536
 `work_dir` must be owned by the agent's user or by root, and if anyone else
 can write to it, it must have the sticky bit, as `/tmp` does. Otherwise every
 script is refused: whoever can rename entries in `work_dir` could swap a staged
-script for their own before the agent runs it. The directories above it need
-the same care, and the agent does not check them.
+script for their own before the agent runs it. It cannot be a symbolic link
+either, since a link can be pointed elsewhere after it is checked; name the
+real directory. The directories above it need the same care, and the agent
+does not check them.
 
 ## How a script runs
 
