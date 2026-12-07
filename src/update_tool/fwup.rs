@@ -82,8 +82,9 @@ const TRANSFER_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 const NO_PUBLIC_KEY: &str =
     "no public_key is configured, so this device cannot verify a firmware signature";
 
-/// The key fwup verifies archives against, if one is configured. An empty or
-/// blank value counts as none: it is a key left out, not one that was set.
+/// The key fwup verifies archives against, if one is configured.
+///
+/// A blank value counts as none: it is a key left out, not one that was set.
 fn public_key(config: &FwupConfig) -> Option<&str> {
     config
         .public_key
@@ -130,7 +131,7 @@ impl Fwup {
         // reached and its config fixed remotely, where one that refused to
         // start would need a visit to the device.
         if public_key(&config).is_none() {
-            log::warn!("fwup: {NO_PUBLIC_KEY}; every update will be refused until it is set");
+            log::warn!("fwup: {NO_PUBLIC_KEY}; every update will be refused until update_tool.public_key is set");
         }
 
         log::info!("fwup {version} writing to {}", config.device.display());
