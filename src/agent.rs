@@ -1272,9 +1272,15 @@ async fn next_install_event(install: &mut Option<InstallSession>) -> InstallEven
 }
 
 /// Whether the server has been quiet for long enough to call the socket dead:
-/// two heartbeat intervals, which is two heartbeats it did not answer.
+/// two heartbeats it did not answer.
+///
+/// This is checked on a heartbeat tick, so a limit of exactly two intervals
+/// would land on one, and whether a single late reply ended the session would
+/// come down to how late that tick ran. Half an interval more keeps the limit
+/// between ticks. It still trips on the third tick after the last reply, by
+/// which time two heartbeats have gone unanswered.
 fn silent_too_long(silent: std::time::Duration, heartbeat: std::time::Duration) -> bool {
-    silent >= heartbeat * 2
+    silent >= heartbeat * 2 + heartbeat / 2
 }
 
 /// Completes at `deadline`, or never if there is not one.
@@ -1434,11 +1440,15 @@ mod tests {
     fn two_unanswered_heartbeats_is_a_dead_socket() {
         let heartbeat = Duration::from_secs(30);
 
-        // One late reply is a slow network, not a dead one.
+        // One late reply is a slow network, not a dead one, even when the
+        // tick that checks runs late and the reply before it came back fast.
         assert!(!silent_too_long(Duration::from_secs(31), heartbeat));
-        assert!(!silent_too_long(Duration::from_secs(59), heartbeat));
+        assert!(!silent_too_long(Duration::from_secs(60), heartbeat));
+        assert!(!silent_too_long(Duration::from_millis(60_900), heartbeat));
 
-        assert!(silent_too_long(Duration::from_secs(60), heartbeat));
+        // The third tick after the last reply, less the round trip that reply
+        // took: two heartbeats sent since, and neither answered.
+        assert!(silent_too_long(Duration::from_millis(89_500), heartbeat));
         assert!(silent_too_long(Duration::from_secs(600), heartbeat));
     }
 }
