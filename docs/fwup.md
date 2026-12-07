@@ -70,8 +70,9 @@ device = "/dev/mmcblk0"
 binary = "/usr/bin/fwup"
 task = "upgrade"
 
-# Verify the archive on the device. NervesHub checked the signature at upload,
-# which says nothing about the bytes that arrived here.
+# Required: without it every update is refused before it is downloaded.
+# NervesHub checked the signature at upload, which says nothing about the bytes
+# that arrived here.
 public_key = "..."
 
 # Required. Without it the agent refuses to start -- see below.
