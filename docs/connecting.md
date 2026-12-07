@@ -167,10 +167,10 @@ correct for the server and useless for the device.
 For fwup, the agent hashes the archive as it streams it into fwup and withholds
 the end of it until the SHA-256 matches the checksum NervesHub sent. That stops
 a wrong archive, not one laid out to get past it, so `public_key` is required as
-well. Before fwup installs anything, it checks the archive's signature against
-the key, and the agent checks that the signed uuid is the release NervesHub
-sent. NervesHub checked the signature at upload, which says nothing about the
-bytes that arrived here, and an agent with no key refuses every update.
+well, and an agent with no key refuses every update. NervesHub checked the
+signature at upload, which says nothing about the bytes that arrived here, so
+before fwup installs anything it checks the signature against the key, and the
+agent checks that the signed uuid is the release NervesHub sent.
 
 ### When a download stalls
 
