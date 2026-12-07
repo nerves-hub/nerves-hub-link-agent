@@ -380,8 +380,8 @@ impl std::fmt::Debug for Identity {
                 .finish(),
             Identity::SharedSecret {
                 product_key,
+                product_secret: _,
                 identifier,
-                ..
             } => f
                 .debug_struct("SharedSecret")
                 .field("product_key", product_key)
