@@ -447,8 +447,15 @@ impl Fwup {
             head.extend_from_slice(&chunk);
 
             // A broken pipe is fwup done with the metadata and reading no more.
-            if stdin.write_all(&chunk).await.is_err() {
-                break;
+            match stdin.write_all(&chunk).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => break,
+                Err(e) => {
+                    return Err(Error::UpdateTool {
+                        tool: "fwup",
+                        message: format!("writing to fwup -m: {e}"),
+                    })
+                }
             }
         }
 
