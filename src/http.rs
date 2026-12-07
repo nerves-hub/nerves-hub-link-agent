@@ -311,7 +311,7 @@ impl Response {
                 Ok(Err(e)) => return Err(e),
                 Err(_) => {
                     return Err(Error::Download(format!(
-                        "{} took more than {:?} to send {} bytes of JSON",
+                        "{} did not finish sending JSON within {:?} ({} bytes received)",
                         self.host,
                         self.stall,
                         body.len()
@@ -793,7 +793,8 @@ mod tests {
             .expect_err("a body that never finishes is not JSON");
 
         assert!(
-            matches!(&error, Error::Download(m) if m.contains("took more than")),
+            matches!(&error, Error::Download(m) if m.starts_with("127.0.0.1")
+                && m.contains("did not finish sending JSON within")),
             "got: {error}"
         );
         assert!(started.elapsed() < STALL * 4, "{:?}", started.elapsed());
