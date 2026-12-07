@@ -577,13 +577,12 @@ async fn feed(
 
     let mut hasher = Sha256::new();
     let mut bytes = 0u64;
-    let mut held: Vec<u8> = Vec::with_capacity(HELD_BACK * 2);
 
     // What was read to identify the archive goes first, through the same
     // hash and the same hold-back as the rest.
     hasher.update(&head);
     bytes += head.len() as u64;
-    held.extend_from_slice(&head);
+    let mut held = head;
 
     // fwup exited early -- a bad signature, a full device, a task that matches
     // nothing. The broken pipe is the symptom; the reason is on stderr, and the
