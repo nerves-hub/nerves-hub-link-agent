@@ -492,7 +492,7 @@ impl Ipc {
                                 }
 
                                 Err(method) => {
-                                    let response = self.handle_method(method, &mut subscriptions).await;
+                                    let response = self.handle_method(*method, &mut subscriptions).await;
                                     write_line(write_half, &Frame::Response { id, result: response }).await?;
                                 }
                             },
@@ -631,13 +631,14 @@ impl Ipc {
     ///
     /// The command is with the agent once this returns, so a wait that is
     /// dropped, as when the connection closes, loses only the answer.
-    async fn hand_over(&self, method: Method) -> Result<Handed, Method> {
+    async fn hand_over(&self, method: Method) -> Result<Handed, Box<Method>> {
         let (reply, answer) = oneshot::channel();
 
         let (command, refused) = match method {
             Method::MarkValid => (Command::MarkValid(reply), "mark_valid_failed"),
             Method::Reboot { reason } => (Command::Reboot { reason, reply }, "reboot_refused"),
-            other => return Err(other),
+            // Boxed, because a `Method` is large and this is the rare path.
+            other => return Err(Box::new(other)),
         };
 
         let taken = self.commands.send(command).await.is_ok();

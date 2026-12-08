@@ -390,8 +390,8 @@ impl Agent {
         }
     }
 
-    /// Drive `until` to its end, answering applications meanwhile, or `None`
-    /// if the agent is shutting down first.
+    /// Drive `until` to its end and return its output, answering applications
+    /// meanwhile; `None` if the agent shuts down first.
     ///
     /// Applications are answered while the agent waits between sessions and
     /// while it connects, not only in a session. A device with no network
@@ -827,7 +827,13 @@ impl Agent {
                 // Same rule as an operator's reboot: rebooting now would leave
                 // a half-written slot. Unlike the operator, the application is
                 // waiting for an answer, so it is told and can ask again.
-                if self.installing() {
+                //
+                // In a session, an install that has finished but that the
+                // session has not yet collected counts too: rebooting first
+                // would lose its outcome before NervesHub is told. Offline it
+                // stays uncollected until the next session, so there only a
+                // running install holds the reboot off.
+                if self.installing() || (session.is_some() && self.install.is_some()) {
                     log::warn!(
                         "an application asked to reboot mid-install; refusing until it finishes"
                     );
