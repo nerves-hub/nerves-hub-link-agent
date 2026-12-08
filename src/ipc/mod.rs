@@ -507,34 +507,22 @@ impl Ipc {
 
         let result = match method {
             Method::Status => self.handle_method(method, &mut Vec::new()).await,
-            // The agent carries these out from its session with NervesHub,
-            // and between sessions they wait for the next one. A visit may not
-            // hold its place that long, so it is refused while the agent is
-            // between sessions, and otherwise stops waiting after its time,
-            // though a command already queued still runs.
+            // The agent takes these whether or not it has a session, but it
+            // can be busy, and a visit may not hold its place while it is. The
+            // visit stops waiting after its time, though a command already
+            // queued still runs.
             Method::MarkValid | Method::Reboot { .. } => {
-                let connection = self.shared.lock().await.connection;
-
-                if matches!(connection, None | Some(ConnectionState::Disconnected)) {
-                    error(
-                        "not_connected",
-                        "the agent carries out mark_valid and reboot while connected \
-                         to NervesHub, and is not connected",
-                    )
-                } else {
-                    tokio::time::timeout(VISIT_LIMIT, self.handle_method(method, &mut Vec::new()))
-                        .await
-                        .unwrap_or_else(|_| {
-                            error(
-                                "not_connected",
-                                &format!(
-                                    "the agent did not get to this within {VISIT_LIMIT:?}; it \
-                                     carries out mark_valid and reboot while connected to \
-                                     NervesHub, and may still carry it out then"
-                                ),
-                            )
-                        })
-                }
+                tokio::time::timeout(VISIT_LIMIT, self.handle_method(method, &mut Vec::new()))
+                    .await
+                    .unwrap_or_else(|_| {
+                        error(
+                            "agent_busy",
+                            &format!(
+                                "the agent did not get to this within {VISIT_LIMIT:?}, and may \
+                                 still carry it out"
+                            ),
+                        )
+                    })
             }
             _ => error(
                 "too_many_observers",
@@ -975,14 +963,10 @@ mod bind_tests {
 mod connection_tests {
     use super::*;
 
+    /// Bound, with nothing taking the agent's commands.
     async fn bound(dir: &Path) -> PathBuf {
-        bound_with(dir, Shared::default()).await
-    }
-
-    /// Bound with `shared` as the agent's state. Nothing takes its commands.
-    async fn bound_with(dir: &Path, shared: Shared) -> PathBuf {
         let path = dir.join("agent.sock");
-        let shared = Arc::new(Mutex::new(shared));
+        let shared = Arc::new(Mutex::new(Shared::default()));
 
         let (ipc, commands) = Ipc::bind(&path, 0o600, None, shared).await.unwrap();
 
@@ -1161,17 +1145,6 @@ mod connection_tests {
             "the visit stayed open"
         );
 
-        // The agent carries out `mark_valid` from its session with NervesHub,
-        // which it does not have here, and a visit is not kept waiting for one.
-        let (mut marking, _) = connected(&path, CALLING).await.expect("a visit");
-        let asked = tokio::time::Instant::now();
-        let refused = request(&mut marking, r#""method":"mark_valid""#).await;
-        assert!(refused.contains("not_connected"), "{refused}");
-        assert!(
-            asked.elapsed() < VISIT_LIMIT / 2,
-            "the visit was kept waiting"
-        );
-
         // And one that asks nothing gives its place up when its time is out.
         assert!(
             closed(silent, VISIT_LIMIT * 2).await,
@@ -1179,23 +1152,53 @@ mod connection_tests {
         );
     }
 
-    /// Connected, but with nothing taking the agent's commands, as when its
-    /// session has just ended, a visit's `mark_valid` is given up on rather
-    /// than holding the place until the next session.
+    /// The agent answers `mark_valid` with or without a session, so a visit's
+    /// is passed on whatever the state of the connection, here none at all.
+    #[tokio::test]
+    async fn a_visit_can_mark_a_boot_valid_without_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+        let shared = Arc::new(Mutex::new(Shared::default()));
+
+        let (ipc, mut commands) = Ipc::bind(&path, 0o600, None, shared).await.unwrap();
+        std::mem::forget(ipc);
+
+        // The agent's side, answering as it does between sessions.
+        tokio::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                match command {
+                    Command::MarkValid(reply) => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    Command::Reboot { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                }
+            }
+        });
+
+        let _held = fill_observers(&path).await;
+
+        let (mut visit, _) = connected(&path, CALLING).await.expect("a visit");
+        let answer = request(&mut visit, r#""method":"mark_valid""#).await;
+        assert!(
+            answer.contains("result") && !answer.contains("error"),
+            "{answer}"
+        );
+    }
+
+    /// With nothing taking the agent's commands, as when it is busy, a
+    /// visit's `mark_valid` is given up on rather than holding the place.
     #[tokio::test]
     async fn a_visit_is_not_kept_waiting_on_the_agent() {
         let dir = tempfile::tempdir().unwrap();
-        let shared = Shared {
-            connection: Some(ConnectionState::Connected),
-            ..Shared::default()
-        };
-        let path = bound_with(dir.path(), shared).await;
+        let path = bound(dir.path()).await;
 
         let _held = fill_observers(&path).await;
 
         let (mut visit, _) = connected(&path, CALLING).await.expect("a visit");
         let refused = request(&mut visit, r#""method":"mark_valid""#).await;
-        assert!(refused.contains("not_connected"), "{refused}");
+        assert!(refused.contains("agent_busy"), "{refused}");
         assert!(
             closed(&mut visit, VISIT_LIMIT / 2).await,
             "the visit stayed open"

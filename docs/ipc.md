@@ -40,10 +40,9 @@ it. A connection that has not sent it within 10 seconds is closed.
   in as a visit, on one of three places kept for visits, for a single `status`,
   `mark_valid` or `reboot`. Any other method is answered with
   `too_many_observers`. The connection is closed after the answer, or after 10
-  seconds if no request comes. The agent carries out `mark_valid` and `reboot`
-  while it is connected to NervesHub, so a visit is answered `not_connected`
-  while it is not, or if the agent has not got to the request within 10
-  seconds; in that case the request may still be carried out later.
+  seconds if no request comes. If the agent has not got to a visit's
+  `mark_valid` or `reboot` within 10 seconds, the visit is answered
+  `agent_busy`, and the request may still be carried out later.
 - **controller** — additionally answers `update_available` and `reboot_request`.
   **At most one.** A second is refused with `controller_taken` rather than
   replacing the first: two processes each believing they decide whether the
@@ -90,7 +89,8 @@ Errors carry a stable code:
 ```
 
 `not_connected`, `unknown_method`, `controller_taken`, `too_many_observers`,
-`unsupported`, `mark_valid_failed`, `reboot_refused`, `agent_stopping`.
+`unsupported`, `mark_valid_failed`, `reboot_refused`, `agent_stopping`,
+`agent_busy`.
 
 ## Agent → application
 
