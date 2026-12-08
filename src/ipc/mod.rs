@@ -637,7 +637,7 @@ impl Ipc {
         let (command, refused) = match method {
             Method::MarkValid => (Command::MarkValid(reply), "mark_valid_failed"),
             Method::Reboot { reason } => (Command::Reboot { reason, reply }, "reboot_refused"),
-            // Boxed, because a `Method` is large and this is the rare path.
+            // Boxed, because a `Method` is large.
             other => return Err(Box::new(other)),
         };
 
@@ -1339,8 +1339,8 @@ mod connection_tests {
         let (ipc, mut commands) = Ipc::bind(&path, 0o600, None, shared).await.unwrap();
         std::mem::forget(ipc);
 
-        // Several times, since which the connection sees first, the request
-        // or the end of what the client sends, is up to the scheduler.
+        // Several times, since whether the pump sees the end of input or the
+        // agent's answer first is up to the scheduler.
         for _ in 0..20 {
             let mut stream = UnixStream::connect(&path).await.unwrap();
             let request = r#"{"type":"request","id":"1","method":"reboot","params":{}}"#;
