@@ -217,13 +217,22 @@ An install keeps going when the socket drops. The agent reconnects on its usual
 backoff while the install runs, and sends the progress and the result over
 whichever connection is up by then.
 
+An install can finish before any connection is back. The agent settles it
+anyway: applications hear `update_installed` or `update_failed`, `mark_valid`
+works again, and the reboot the update needs follows `reboot.policy`, without
+the `rebooting` message. NervesHub misses the progress it would have seen and
+is told `completed` or `failed` just after the next join. A reboot before then
+leaves that report unsent, and NervesHub learns how the install went from the
+firmware the device joins with.
+
 While an install is running, every join of the `device` topic carries
 `currently_downloading_uuid`: the UUID of the firmware being installed, from
 the update's `firmware_meta`. NervesHub treats a join without it as a device
 that isn't updating, and abandons the update it had open: it records the update
 as abandoned, counts it as a failure against the device, and loses track of the
-install still running. Once the install succeeds or fails, joins leave the key
-out again. This matches what `nerves_hub_link` and the ESP32 agent send.
+install still running. Once NervesHub has been told the install succeeded or
+failed, joins leave the key out again, so the join just before that report
+still carries it. This matches what `nerves_hub_link` and the ESP32 agent send.
 
 The firmware download is its own HTTP connection, so a NervesHub restart
 doesn't interrupt it. A network outage can, and an interrupted download starts
@@ -239,7 +248,8 @@ update. The agent sends it back:
 - as `current_update_id` on every join of the `device` topic while the device
   is still working on the update. That runs from applying it until the device
   reboots into it, so it goes on after the install, through a reboot the
-  application defers (`reboot.policy` of `ask` or `never`).
+  application defers (`reboot.policy` of `ask` or `never`). An install that
+  fails is named until NervesHub has been told it failed.
 
 NervesHub applies a report that names an update to that update, and ignores it
 if the update is no longer the one in progress, so a late report can't land on

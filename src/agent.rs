@@ -197,6 +197,12 @@ pub struct Agent {
     shell: Option<ShellSession>,
     /// The install in flight, if there is one.
     install: Option<InstallSession>,
+    /// How the last install ended, until NervesHub has been told.
+    ///
+    /// An install settles when it finishes, session or not: the tool comes
+    /// back and applications are told. Only the report to NervesHub has to
+    /// wait for a session, and it goes on the next join.
+    install_unreported: Option<InstallOutcome>,
     /// What the device was running when the tool was last available.
     ///
     /// An install owns the tool, so `current_firmware` cannot be asked during
@@ -209,9 +215,9 @@ pub struct Agent {
     /// `join_params` needs the tool for more than metadata -- fwup adds its own
     /// version, RAUC adds its compatible string -- so a reconnect during an
     /// install cannot build one. Without this cached, such a reconnect could
-    /// not join at all, and since the tool only comes back through a live
-    /// session, it could never join again: the agent would back off and retry
-    /// forever with the firmware sitting installed and unreported.
+    /// not join at all: the agent would back off and retry for the rest of the
+    /// install, and NervesHub, seeing a device that is not there, would hear
+    /// nothing of the install until it was over.
     join_params: Option<Vec<(&'static str, serde_json::Value)>>,
     /// Which tool this is. Static for the life of the process, and needed on
     /// every join, including the ones an install is holding the tool through.
@@ -239,19 +245,45 @@ struct ShellSession {
     output: mpsc::Receiver<String>,
 }
 
-/// An install running as a task, and the two things the session loop needs
-/// from it: progress as it happens, and the tool back when it is done.
+/// An install running as a task, and the two things the agent needs from it,
+/// session or not: progress as it happens, and the tool back when it is done.
 struct InstallSession {
     /// The firmware being installed, from the update that started it. Its UUID
-    /// goes on every join until the install ends.
+    /// goes on every join until NervesHub is told how the install ended.
     firmware: FirmwareMeta,
     /// The id NervesHub sent the update with. Every report about the install
-    /// carries it, and so does every join until the install ends -- and past
-    /// that, if it ends waiting for a reboot.
+    /// carries it, and so does every join until NervesHub is told how the
+    /// install ended -- and past that, if it ends waiting for a reboot.
     update_id: Option<String>,
     progress: mpsc::UnboundedReceiver<(Stage, u8)>,
     #[allow(clippy::type_complexity)]
     task: tokio::task::JoinHandle<(Tool, Result<crate::update_tool::Installed, Error>)>,
+}
+
+/// How an install ended, kept for NervesHub until a session can tell it.
+struct InstallOutcome {
+    /// The firmware it installed, or tried to. Its UUID goes on every join
+    /// until NervesHub is told, as it did while the install ran.
+    firmware: FirmwareMeta,
+    /// The id NervesHub sent the update with, named in the report and, until
+    /// the report is sent, on every join.
+    update_id: Option<String>,
+    /// Why it failed, or `None` if it succeeded.
+    failure: Option<String>,
+}
+
+/// The session NervesHub is told things through, when there is one.
+///
+/// Most of what the agent does is the same with a session and without one,
+/// less the telling: an application is answered and an install settles either
+/// way.
+type Session<'a> = Option<(&'a mut Link, &'a mut Transport)>;
+
+/// The same session again, for a second use of it.
+fn reborrow<'a>(session: &'a mut Session<'_>) -> Session<'a> {
+    session
+        .as_mut()
+        .map(|(link, transport)| (&mut **link, &mut **transport))
 }
 
 impl Agent {
@@ -336,6 +368,7 @@ impl Agent {
             pending_logs: logging::Pending::new(pending_lines),
             shell: None,
             install: None,
+            install_unreported: None,
             firmware,
             join_params,
             tool_name,
@@ -391,12 +424,15 @@ impl Agent {
     }
 
     /// Drive `until` to its end and return its output, answering applications
-    /// meanwhile; `None` if the agent shuts down first.
+    /// and following an install meanwhile; `None` if the agent shuts down
+    /// first.
     ///
-    /// Applications are answered while the agent waits between sessions and
-    /// while it connects, not only in a session. A device with no network
-    /// would otherwise leave `agent-ctl reboot` and `mark-valid` waiting for a
-    /// session that may never come.
+    /// Both go on while the agent waits between sessions and while it
+    /// connects, not only in a session. A device with no network would
+    /// otherwise leave `agent-ctl reboot` and `mark-valid` waiting for a
+    /// session that may never come, and an install that finished offline
+    /// holding the tool until one did, so that `mark-valid` could only be
+    /// refused.
     async fn answering_until<T>(
         &mut self,
         until: impl std::future::Future<Output = T>,
@@ -407,6 +443,17 @@ impl Agent {
             tokio::select! {
                 done = &mut until => return Some(done),
                 command = self.commands.recv() => self.answer(command?, None).await,
+
+                // Settling an install can ask the controller about a reboot,
+                // and `until` waits while it does. A connect that times out
+                // for it is retried on the usual backoff.
+                event = next_install_event(&mut self.install) => {
+                    // With no session to end, a failure here is the install
+                    // task's, and there is nothing more to do than say so.
+                    if let Err(e) = self.on_install_event(event, None).await {
+                        log::error!("{e}");
+                    }
+                }
             }
         }
     }
@@ -432,9 +479,9 @@ impl Agent {
         // other slot and is not running yet.
         //
         // Nothing on this path may reach for the tool. A session that could not
-        // start without it would be unable to start during an install, and the
-        // tool only comes back through a session -- so the first mid-install
-        // disconnect would strand the agent for good.
+        // start without it would be unable to start during an install, so a
+        // mid-install disconnect would keep the device off NervesHub until the
+        // install was over.
         let (firmware, join_params) = match self.tool.as_ref() {
             Some(tool) => {
                 let firmware = tool.current_firmware()?;
@@ -461,27 +508,25 @@ impl Agent {
             .update_shared(|shared| shared.firmware = Some(firmware.clone()))
             .await;
 
-        // What an install is writing, read at every join rather than kept from
-        // the first: a session that starts mid-install has to say so, and one
-        // that starts after it ended must not.
+        // What an install is writing, and the update the device is still
+        // working on, read at every join rather than kept from the first: a
+        // session that starts mid-install has to say so, and one that starts
+        // once NervesHub knows how it ended must not.
         //
-        // An install whose task finished during the backoff still counts. Its
-        // outcome is reported from the loop below, after this join, and a join
-        // that said nothing was installing would have NervesHub abandon the
-        // update just before being told how it went.
-        let currently_downloading = self
-            .install
-            .as_ref()
-            .and_then(|install| install.firmware.uuid.clone());
-
-        // The update the device is still working on: the one installing, or
-        // the one installed and waiting for a reboot. Without it NervesHub
-        // abandons whatever update it has open for the device, and in the
-        // second case that is an update that worked.
-        let current_update_id = match &self.install {
-            Some(install) => install.update_id.clone(),
-            None => self.awaiting_reboot.clone(),
-        };
+        // An install that ended while the device was offline still counts
+        // until it is reported, which is just after this join. A join that
+        // said nothing was installing would have NervesHub abandon the update
+        // just before being told how it went.
+        //
+        // After that, an installed update waiting for its reboot is still the
+        // one the device is on. Without it NervesHub abandons whatever update
+        // it has open for the device, and that is an update that worked.
+        let (currently_downloading, current_update_id) =
+            match (&self.install, &self.install_unreported) {
+                (Some(install), _) => (install.firmware.uuid.clone(), install.update_id.clone()),
+                (None, Some(ended)) => (ended.firmware.uuid.clone(), ended.update_id.clone()),
+                (None, None) => (None, self.awaiting_reboot.clone()),
+            };
 
         transport
             .send(&link.join(
@@ -531,6 +576,11 @@ impl Agent {
                                 firmware.uuid_or_unknown()
                             );
                             self.set_connection(ConnectionState::Connected).await;
+
+                            // An install that ended with nobody to tell, or
+                            // whose report did not make it out.
+                            self.report_install(Some((&mut link, &mut transport)))
+                                .await;
 
                             if std::mem::take(&mut self.validation_unreported)
                                 && transport.send(&link.firmware_validated()).await.is_err()
@@ -693,39 +743,10 @@ impl Agent {
                 // One arm, not two: `select!` holds every arm's future at once,
                 // and two of them borrowing `self.install` is two mutable
                 // borrows of the same field.
-                event = next_install_event(&mut self.install) => match event {
-                    InstallEvent::Progress { uuid, update_id, stage, percent } => {
-                        forward_progress(
-                            &mut link,
-                            &mut transport,
-                            &self.ipc,
-                            &uuid,
-                            update_id.as_deref(),
-                            stage,
-                            percent,
-                        )
+                event = next_install_event(&mut self.install) => {
+                    self.on_install_event(event, Some((&mut link, &mut transport)))
                         .await?;
-                    }
-
-                    InstallEvent::Finished(outcome) => match *outcome {
-                        Ok((tool, result)) => {
-                            self.on_install_finished(&mut link, &mut transport, tool, result)
-                                .await?;
-                        }
-
-                        // The task itself failed -- panicked, or was aborted.
-                        // The tool went with it, so there is nothing to put
-                        // back and no way to say what this device runs. Ending
-                        // the session starts again from a known state.
-                        Err(e) => {
-                            self.install = None;
-                            return Err(Error::UpdateTool {
-                                tool: "agent",
-                                message: format!("the install task did not finish: {e}"),
-                            });
-                        }
-                    },
-                },
+                }
 
                 line = recv_log(&mut self.logs) => {
                     // Buffered, never sent from here. NervesHub limits how
@@ -785,22 +806,15 @@ impl Agent {
     /// device that has lost it is the one most likely to be asked for either.
     /// With a session NervesHub is told too. Without one, a validation is told
     /// on the next join, and a reboot goes unannounced.
-    async fn answer(&mut self, command: Command, session: Option<(&mut Link, &mut Transport)>) {
+    async fn answer(&mut self, command: Command, session: Session<'_>) {
         match command {
             Command::MarkValid(reply) => {
-                let installing = self.installing();
-
                 let result = match self.tool.as_mut() {
                     Some(tool) => tool.mark_valid().map_err(|e| e.to_string()),
                     // Marking a boot good while an install is writing the
-                    // other slot is not something to guess at.
-                    None if installing => Err("an install is in progress".to_string()),
-                    // An install that has finished keeps the tool until a
-                    // session reports how it went.
-                    None => Err(
-                        "the last install is settled once the agent reaches NervesHub; ask again then"
-                            .to_string(),
-                    ),
+                    // other slot is not something to guess at. The tool comes
+                    // back as soon as the install finishes, session or not.
+                    None => Err("an install is in progress".to_string()),
                 };
 
                 if result.is_ok() {
@@ -828,12 +842,11 @@ impl Agent {
                 // a half-written slot. Unlike the operator, the application is
                 // waiting for an answer, so it is told and can ask again.
                 //
-                // In a session, an install that has finished but that the
-                // session has not yet collected counts too: rebooting first
-                // would lose its outcome before NervesHub is told. Offline it
-                // stays uncollected until the next session, so there only a
-                // running install holds the reboot off.
-                if self.installing() || (session.is_some() && self.install.is_some()) {
+                // An install that has finished but has not yet been settled
+                // counts too, for the moment until it is: rebooting first
+                // would lose its outcome. That is so with a session and
+                // without one, because both settle it.
+                if self.install.is_some() {
                     log::warn!(
                         "an application asked to reboot mid-install; refusing until it finishes"
                     );
@@ -853,15 +866,6 @@ impl Agent {
                 }
             }
         }
-    }
-
-    /// Whether an install is still writing. One that has finished stays in
-    /// `install` until a session reports how it went, though it has written
-    /// all it will.
-    fn installing(&self) -> bool {
-        self.install
-            .as_ref()
-            .is_some_and(|install| !install.task.is_finished())
     }
 
     /// Run a support script without blocking the loop.
@@ -1058,6 +1062,16 @@ impl Agent {
         // here on are about this one.
         self.forget_awaiting_reboot();
 
+        // So is one whose outcome never reached NervesHub. The join that
+        // brought this update reported it, and if that report was lost the
+        // update it named has been superseded anyway.
+        if let Some(ended) = self.install_unreported.take() {
+            log::warn!(
+                "update {} ended without NervesHub hearing how; it is superseded",
+                ended.update_id.as_deref().unwrap_or("(unnamed)")
+            );
+        }
+
         let update_id = update.update_id.clone();
 
         // The installer's callback is synchronous and everything that reports
@@ -1094,16 +1108,73 @@ impl Agent {
         Ok(())
     }
 
-    /// An install has finished. Put the tool back and act on the outcome.
+    /// Act on what an install had to say, with a session or without one.
+    async fn on_install_event(
+        &mut self,
+        event: InstallEvent,
+        session: Session<'_>,
+    ) -> Result<(), Error> {
+        match event {
+            InstallEvent::Progress {
+                uuid,
+                update_id,
+                stage,
+                percent,
+            } => {
+                forward_progress(
+                    session,
+                    &self.ipc,
+                    &uuid,
+                    update_id.as_deref(),
+                    stage,
+                    percent,
+                )
+                .await
+            }
+
+            InstallEvent::Finished(outcome) => match *outcome {
+                Ok((tool, result)) => self.on_install_finished(session, tool, result).await,
+
+                // The task itself failed -- panicked, or was aborted. The tool
+                // went with it, so there is nothing to put back and no way to
+                // say what this device runs. In a session, ending it starts
+                // again from a known state.
+                Err(e) => {
+                    self.install = None;
+
+                    Err(Error::UpdateTool {
+                        tool: "agent",
+                        message: format!("the install task did not finish: {e}"),
+                    })
+                }
+            },
+        }
+    }
+
+    /// An install has finished. Put the tool back and act on the outcome,
+    /// with a session or without one.
+    ///
+    /// Without one, everything but telling NervesHub happens now: the tool
+    /// comes back, applications hear how it went, and a reboot it needs is
+    /// settled. NervesHub is told on the next join.
     async fn on_install_finished(
         &mut self,
-        link: &mut Link,
-        transport: &mut Transport,
+        mut session: Session<'_>,
         tool: Tool,
         result: Result<crate::update_tool::Installed, Error>,
     ) -> Result<(), Error> {
-        let update_id = self.install.take().and_then(|install| install.update_id);
         self.tool = Some(tool);
+
+        let Some(InstallSession {
+            firmware,
+            update_id,
+            ..
+        }) = self.install.take()
+        else {
+            // Only an install can hand the tool back, so this is a bug.
+            log::error!("an install finished that the agent was not following");
+            return Ok(());
+        };
 
         match result {
             Ok(installed) => {
@@ -1133,9 +1204,16 @@ impl Agent {
                 // until the device reconnects on the new firmware, which is a
                 // reboot away and reads as a stall in the meantime. The failure
                 // path has always reported itself; only success was silent.
-                let _ = transport
-                    .send(&link.status("completed", None, update_id.as_deref()))
-                    .await;
+                //
+                // Offline, an immediate reboot goes ahead unreported. The
+                // device then joins on the new firmware, which is how
+                // NervesHub learns of an install it never heard finish.
+                self.install_unreported = Some(InstallOutcome {
+                    firmware,
+                    update_id: update_id.clone(),
+                    failure: None,
+                });
+                self.report_install(reborrow(&mut session)).await;
 
                 if installed.reboot_required {
                     // Until the reboot, which the application may put off for
@@ -1144,7 +1222,7 @@ impl Agent {
                     // or a restart while the question is open says so too.
                     self.await_reboot(update_id.clone());
 
-                    self.settle_reboot(link, transport, &installed.firmware, update_id)
+                    self.settle_reboot(session, &installed.firmware, update_id)
                         .await?;
                 }
             }
@@ -1153,11 +1231,14 @@ impl Agent {
                 log::error!("install failed: {e}");
 
                 // Best effort: the local bookkeeping below matters more than a
-                // report that cannot be delivered, and the reconnect reports
-                // whatever the device is actually running.
-                let _ = transport
-                    .send(&link.status("failed", Some(&e.to_string()), update_id.as_deref()))
-                    .await;
+                // report that cannot be delivered, and one that is not sent now
+                // goes on the next join.
+                self.install_unreported = Some(InstallOutcome {
+                    firmware,
+                    update_id,
+                    failure: Some(e.to_string()),
+                });
+                self.report_install(session).await;
 
                 self.ipc.broadcast(Event::UpdateFailed {
                     reason: e.to_string(),
@@ -1170,10 +1251,28 @@ impl Agent {
         Ok(())
     }
 
+    /// Tell NervesHub how the last install ended, if it has not been told and
+    /// there is a session to tell it through. Kept for the next join if not.
+    async fn report_install(&mut self, session: Session<'_>) {
+        let (Some(ended), Some((link, transport))) = (&self.install_unreported, session) else {
+            return;
+        };
+
+        let report = match &ended.failure {
+            None => link.status("completed", None, ended.update_id.as_deref()),
+            Some(reason) => link.status("failed", Some(reason), ended.update_id.as_deref()),
+        };
+
+        if transport.send(&report).await.is_ok() {
+            self.install_unreported = None;
+        }
+    }
+
+    /// Whether to reboot into an update that installed, and when, with a
+    /// session or without one. Only the `rebooting` message needs a session.
     async fn settle_reboot(
         &mut self,
-        link: &mut Link,
-        transport: &mut Transport,
+        session: Session<'_>,
         firmware: &FirmwareMeta,
         update_id: Option<String>,
     ) -> Result<(), Error> {
@@ -1204,9 +1303,13 @@ impl Agent {
             RebootDecision::Reboot => {
                 // Best effort, like the operator-triggered reboot. The decision
                 // is made and the firmware is already in the slot; a socket
-                // that has gone away is not a reason to leave the device on the
-                // old one until someone power-cycles it.
-                let _ = transport.send(&link.rebooting()).await;
+                // that has gone away, or was never there, is not a reason to
+                // leave the device on the old one until someone power-cycles
+                // it.
+                if let Some((link, transport)) = session {
+                    let _ = transport.send(&link.rebooting()).await;
+                }
+
                 self.reboot(&format!("{:?}", decided.source)).await;
             }
 
@@ -1317,18 +1420,23 @@ impl Agent {
 /// deployment view, IPC subscribers are watching an update they may have
 /// approved, and the shared state answers a `status` from an application that
 /// connected halfway through.
+///
+/// Without a session, NervesHub misses the report. It is a percentage, out of
+/// date by the time there is a session to send it through, and the next one
+/// after the join says where the install has got to.
 async fn forward_progress(
-    link: &mut Link,
-    transport: &mut Transport,
+    session: Session<'_>,
     ipc: &Ipc,
     uuid: &str,
     update_id: Option<&str>,
     stage: Stage,
     percent: u8,
 ) -> Result<(), Error> {
-    transport
-        .send(&link.progress(stage, percent, update_id))
-        .await?;
+    if let Some((link, transport)) = session {
+        transport
+            .send(&link.progress(stage, percent, update_id))
+            .await?;
+    }
 
     ipc.broadcast(Event::UpdateProgress { stage, percent });
 
