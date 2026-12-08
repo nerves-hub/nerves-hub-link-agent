@@ -178,10 +178,10 @@ async fn the_agent_reconnects_while_an_install_is_still_running() {
     );
 }
 
-/// An application's reboot is refused while an install is writing, as an
-/// operator's is, and only then. An install that has finished has written all
-/// it will, so it is no reason to wait, though here the device is offline and
-/// cannot report how the install went yet.
+/// Offline, an application's reboot is refused while an install is writing,
+/// as an operator's is, and only then. A finished install has written all it
+/// will and cannot be reported until a session comes back, so it is no reason
+/// to wait.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_application_reboot_waits_only_for_a_running_install() {
     let work = scratch("reboot-mid-install");

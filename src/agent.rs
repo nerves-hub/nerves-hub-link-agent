@@ -856,8 +856,8 @@ impl Agent {
     }
 
     /// Whether an install is still writing. One that has finished stays in
-    /// `install` until a session reports how it went, but it has written all
-    /// it will, so it is no reason to hold off a reboot.
+    /// `install` until a session reports how it went, though it has written
+    /// all it will.
     fn installing(&self) -> bool {
         self.install
             .as_ref()

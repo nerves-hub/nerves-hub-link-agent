@@ -1332,8 +1332,6 @@ mod connection_tests {
     /// does, still has its `reboot` carried out and answered.
     #[tokio::test]
     async fn a_client_that_has_stopped_sending_is_still_answered() {
-        use tokio::io::AsyncWriteExt;
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("agent.sock");
         let shared = Arc::new(Mutex::new(Shared::default()));
