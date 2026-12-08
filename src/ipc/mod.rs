@@ -626,8 +626,8 @@ impl Ipc {
         })?
     }
 
-    /// For a `mark_valid` or `reboot`, give it to the agent and return the
-    /// wait for its answer. Any other method is given back.
+    /// Give a `mark_valid` or `reboot` to the agent and return the wait for its
+    /// answer; any other method is given back.
     ///
     /// The command is with the agent once this returns, so a wait that is
     /// dropped, as when the connection closes, loses only the answer.
