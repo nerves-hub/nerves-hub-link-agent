@@ -20,7 +20,7 @@ application's `"1"` are different requests.
 ## Connecting
 
 The first line an application sends is `hello`; nothing else is accepted before
-it.
+it. A connection that has not sent it within 10 seconds is closed.
 
 ```json
 {"type":"hello","name":"line-controller","role":"controller","api":1,
@@ -34,7 +34,16 @@ it.
 `role` is `observer` (default) or `controller`.
 
 - **observer** — receives subscribed events, may call methods, is never asked to
-  decide anything. Any number may connect.
+  decide anything. At most 28 at once; past that, a `hello` that subscribes to
+  something is refused with `too_many_observers`. One that subscribes to
+  nothing, as a one-off `agent-ctl status` or `mark-valid` does, is still let
+  in as a visit, on one of three places kept for visits, for a single `status`,
+  `mark_valid` or `reboot`. Any other method is answered with
+  `too_many_observers`. The connection is closed after the answer, or after 10
+  seconds if no request comes. The agent carries out `mark_valid` and `reboot`
+  while it is connected to NervesHub, so a visit is answered `not_connected`
+  while it is not, or if the agent has not got to the request within 10
+  seconds; in that case the request may still be carried out later.
 - **controller** — additionally answers `update_available` and `reboot_request`.
   **At most one.** A second is refused with `controller_taken` rather than
   replacing the first: two processes each believing they decide whether the
@@ -80,8 +89,8 @@ Errors carry a stable code:
 {"type":"response","id":"1","error":{"code":"not_connected","message":"no session with the server"}}
 ```
 
-`not_connected`, `unknown_method`, `controller_taken`, `unsupported`,
-`mark_valid_failed`, `reboot_refused`, `agent_stopping`.
+`not_connected`, `unknown_method`, `controller_taken`, `too_many_observers`,
+`unsupported`, `mark_valid_failed`, `reboot_refused`, `agent_stopping`.
 
 ## Agent → application
 
@@ -184,3 +193,7 @@ immediately rather than leaving the agent parked on an id.
 There is none beyond the filesystem. Anyone who can open the socket can approve
 an update, defer a reboot, and read the device's identity — set `ipc.group` and
 `ipc.mode` accordingly.
+
+`ipc.group` is a group name or a numeric gid. The agent must be a member of it
+(or root) to give the socket to it, and refuses to start if it cannot. The
+socket appears at its path with its final mode and group already set.

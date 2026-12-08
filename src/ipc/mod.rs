@@ -52,6 +52,55 @@ pub enum Command {
 
 type Pending = (Method, oneshot::Sender<Response>);
 
+/// How many applications may be connected at once.
+///
+/// A device has a controller and a handful of observers. Without a limit a
+/// client could open connections until the agent ran out of descriptors,
+/// which it also needs for the websocket, the download and the update tool.
+const MAX_CONNECTIONS: usize = 32;
+
+/// How many of those may be observers.
+///
+/// Fewer than [`MAX_CONNECTIONS`], so that observers cannot between them hold
+/// every connection there is. The difference is kept for the controller and
+/// for short visits, which is how a one-off `agent-ctl` gets in, and so how a
+/// boot gets marked valid.
+const MAX_OBSERVERS: usize = MAX_CONNECTIONS - 4;
+
+/// How many observers past [`MAX_OBSERVERS`] may be in on a short visit.
+///
+/// A visit is for an observer that subscribes to nothing, as a one-off
+/// `agent-ctl status`, `mark-valid` or `reboot` does, so that however many
+/// applications are watching, those still get in. It is one request; see
+/// [`Ipc::visit`]. One fewer than the places left over, so that the last is
+/// always the controller's.
+const MAX_VISITORS: usize = MAX_CONNECTIONS - MAX_OBSERVERS - 1;
+
+/// How long a visit has to make its request, for the agent to get to it, and
+/// to take the answer.
+#[cfg(not(test))]
+const VISIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Under test, short enough to wait out and long enough to fill every place
+/// before the first visit ends.
+#[cfg(test)]
+const VISIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a new connection has to say `hello`.
+///
+/// Until it does, it holds one of the [`MAX_CONNECTIONS`] places while having
+/// no role, and nothing has been logged about it.
+#[cfg(not(test))]
+const HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Short under test, so that the deadline can be waited out.
+#[cfg(test)]
+const HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The pause after a failed `accept`, so a failure that persists is retried
+/// without spinning.
+const ACCEPT_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
+
 #[derive(Clone)]
 pub struct Ipc {
     shared: Arc<Mutex<Shared>>,
@@ -62,33 +111,63 @@ pub struct Ipc {
     controller: Arc<Mutex<Option<mpsc::Sender<Pending>>>>,
     events: tokio::sync::broadcast::Sender<Event>,
     commands: mpsc::Sender<Command>,
+    /// Places for observers. See [`MAX_OBSERVERS`].
+    observers: Arc<tokio::sync::Semaphore>,
+    /// Places for visits. See [`MAX_VISITORS`].
+    visitors: Arc<tokio::sync::Semaphore>,
 }
 
 impl Ipc {
     /// Bind the socket and start accepting.
     ///
-    /// A stale socket file from a killed agent is removed first: refusing to
+    /// A stale socket file from a killed agent is replaced: refusing to
     /// start until someone deletes a file is a bad trade for a device in the
     /// field, and the socket is not a lock.
+    ///
+    /// The socket is bound inside a private directory, given its mode and
+    /// group there, and only then renamed into place, so it is never reachable
+    /// with umask-derived permissions or the agent's own group. A `group` that
+    /// does not resolve, or that the agent may not chown to, is an error.
     pub async fn bind(
         path: &Path,
         mode: u32,
+        group: Option<&str>,
         shared: Arc<Mutex<Shared>>,
     ) -> Result<(Self, mpsc::Receiver<Command>), Error> {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await.ok();
         }
 
-        if path.exists() {
-            tokio::fs::remove_file(path).await.map_err(|e| {
-                Error::Ipc(format!("removing stale socket {}: {e}", path.display()))
+        // Looked up before anything is created, so a group that does not
+        // exist stops the agent with nothing left behind.
+        let gid = group.map(gid_of).transpose()?;
+
+        let staging = Staging::create(path)?;
+
+        // Listening from here on, which is why it happens where nothing else
+        // can reach: a connection made before the mode was final would sit in
+        // the backlog and be served after the rename.
+        let listener = UnixListener::bind(&staging.socket)
+            .map_err(|e| Error::Ipc(format!("binding {}: {e}", path.display())))?;
+
+        if let Some(gid) = gid {
+            std::os::unix::fs::chown(&staging.socket, None, Some(gid)).map_err(|e| {
+                Error::Ipc(format!(
+                    "giving {} to group {}: {e}",
+                    path.display(),
+                    group.unwrap_or_default()
+                ))
             })?;
         }
 
-        let listener = UnixListener::bind(path)
-            .map_err(|e| Error::Ipc(format!("binding {}: {e}", path.display())))?;
+        set_mode(&staging.socket, mode)?;
 
-        set_mode(path, mode)?;
+        // The rename replaces a stale socket from a killed agent in the same
+        // step, so there is no moment with nothing at `path` either.
+        std::fs::rename(&staging.socket, path)
+            .map_err(|e| Error::Ipc(format!("placing {}: {e}", path.display())))?;
+
+        drop(staging);
 
         let (events, _) = tokio::sync::broadcast::channel(64);
         let (commands, command_rx) = mpsc::channel(8);
@@ -98,6 +177,8 @@ impl Ipc {
             controller: Arc::new(Mutex::new(None)),
             events,
             commands,
+            observers: Arc::new(tokio::sync::Semaphore::new(MAX_OBSERVERS)),
+            visitors: Arc::new(tokio::sync::Semaphore::new(MAX_VISITORS)),
         };
 
         let accepting = ipc.clone();
@@ -106,7 +187,16 @@ impl Ipc {
         tokio::spawn(async move {
             log::info!("ipc: listening on {}", socket_path.display());
 
+            let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+
             loop {
+                // Waited for before accepting, so that past the limit a new
+                // connection queues in the kernel's backlog and costs the
+                // agent nothing.
+                let Ok(slot) = Arc::clone(&slots).acquire_owned().await else {
+                    return;
+                };
+
                 match listener.accept().await {
                     Ok((stream, _)) => {
                         let ipc = accepting.clone();
@@ -114,11 +204,16 @@ impl Ipc {
                             if let Err(e) = ipc.serve(stream).await {
                                 log::debug!("ipc: connection ended: {e}");
                             }
+
+                            drop(slot);
                         });
                     }
+                    // Retried, because the usual cause is running out of
+                    // descriptors and that passes. The socket is the only way
+                    // an application reaches the agent.
                     Err(e) => {
                         log::error!("ipc: accept failed: {e}");
-                        return;
+                        tokio::time::sleep(ACCEPT_RETRY).await;
                     }
                 }
             }
@@ -165,13 +260,13 @@ impl Ipc {
 
     async fn serve(&self, stream: UnixStream) -> Result<(), Error> {
         let (read_half, mut write_half) = stream.into_split();
-        let mut lines = BufReader::new(read_half).lines();
+        let mut lines = Lines::new(read_half);
 
         // Nothing is accepted before `hello`, so the role is known before the
         // connection can do anything that depends on it.
-        let first = lines
-            .next_line()
-            .await?
+        let first = tokio::time::timeout(HELLO_TIMEOUT, lines.next_line())
+            .await
+            .map_err(|_| Error::Ipc(format!("no hello within {HELLO_TIMEOUT:?}")))??
             .ok_or_else(|| Error::Ipc("connection closed before hello".into()))?;
 
         let (name, role, subscriptions) = match serde_json::from_str::<Frame>(&first) {
@@ -182,17 +277,10 @@ impl Ipc {
                 subscribe,
             }) => {
                 if api != API_VERSION {
-                    let refusal = Frame::Response {
-                        id: "hello".into(),
-                        result: Response::Err {
-                            error: ErrorBody {
-                                code: "api_mismatch".into(),
-                                message: format!(
-                                    "agent speaks api {API_VERSION}, you asked for {api}"
-                                ),
-                            },
-                        },
-                    };
+                    let refusal = hello_refusal(
+                        "api_mismatch",
+                        &format!("agent speaks api {API_VERSION}, you asked for {api}"),
+                    );
 
                     write_line(&mut write_half, &refusal).await?;
                     return Ok(());
@@ -212,15 +300,10 @@ impl Ipc {
             let mut slot = self.controller.lock().await;
 
             if slot.is_some() {
-                let refusal = Frame::Response {
-                    id: "hello".into(),
-                    result: Response::Err {
-                        error: ErrorBody {
-                            code: "controller_taken".into(),
-                            message: "another connection is already the controller".into(),
-                        },
-                    },
-                };
+                let refusal = hello_refusal(
+                    "controller_taken",
+                    "another connection is already the controller",
+                );
 
                 drop(slot);
                 write_line(&mut write_half, &refusal).await?;
@@ -232,9 +315,47 @@ impl Ipc {
             controller_rx = Some(rx);
         }
 
+        // Past the observer limit, one that subscribes to nothing is let in
+        // for a single request instead; see [`MAX_OBSERVERS`] and
+        // [`MAX_VISITORS`].
+        let (_place, visiting) = if role == Role::Observer {
+            match Arc::clone(&self.observers).try_acquire_owned() {
+                Ok(place) => (Some(place), false),
+                Err(_) => {
+                    let visit = if subscriptions.is_empty() {
+                        Arc::clone(&self.visitors).try_acquire_owned().ok()
+                    } else {
+                        None
+                    };
+
+                    let Some(place) = visit else {
+                        let refusal = hello_refusal(
+                            "too_many_observers",
+                            &format!("{MAX_OBSERVERS} observers are already connected"),
+                        );
+
+                        write_line(&mut write_half, &refusal).await?;
+                        return Ok(());
+                    };
+
+                    (Some(place), true)
+                }
+            }
+        } else {
+            (None, false)
+        };
+
         let update_tool = self.shared.lock().await.update_tool.clone();
 
-        write_line(
+        if visiting {
+            log::info!("ipc: {name} connected as {role:?}, for one request");
+        } else {
+            log::info!("ipc: {name} connected as {role:?}");
+        }
+
+        // Not `?`: a controller that is gone before its welcome is written
+        // still has to give the controller slot back below.
+        let welcomed = write_line(
             &mut write_half,
             &Frame::Welcome {
                 agent_version: env!("CARGO_PKG_VERSION").into(),
@@ -243,13 +364,16 @@ impl Ipc {
                 update_tool,
             },
         )
-        .await?;
+        .await;
 
-        log::info!("ipc: {name} connected as {role:?}");
-
-        let result = self
-            .pump(&mut lines, &mut write_half, controller_rx, subscriptions)
-            .await;
+        let result = match welcomed {
+            Err(e) => Err(e),
+            Ok(()) if visiting => self.visit(&mut lines, &mut write_half).await,
+            Ok(()) => {
+                self.pump(&mut lines, &mut write_half, controller_rx, subscriptions)
+                    .await
+            }
+        };
 
         if role == Role::Controller {
             // Dropping the sender is what makes an outstanding `ask` resolve
@@ -264,7 +388,7 @@ impl Ipc {
 
     async fn pump(
         &self,
-        lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+        lines: &mut Lines<tokio::net::unix::OwnedReadHalf>,
         write_half: &mut tokio::net::unix::OwnedWriteHalf,
         mut controller_rx: Option<mpsc::Receiver<Pending>>,
         subscriptions: Vec<String>,
@@ -345,6 +469,94 @@ impl Ipc {
                 }
             }
         }
+    }
+
+    /// Serve a visit past the limit on observers: one request, then the
+    /// connection is closed. See [`MAX_VISITORS`].
+    ///
+    /// One request rather than a stretch of time, so that the place is free
+    /// again as soon as the command is answered, and so that an application
+    /// that means to stay, publishing metrics or subscribing later, is told it
+    /// cannot rather than welcomed and then cut off.
+    async fn visit(
+        &self,
+        lines: &mut Lines<tokio::net::unix::OwnedReadHalf>,
+        write_half: &mut tokio::net::unix::OwnedWriteHalf,
+    ) -> Result<(), Error> {
+        let next_request = async {
+            loop {
+                match lines.next_line().await? {
+                    Some(line) if line.trim().is_empty() => {}
+                    other => return Ok::<_, Error>(other),
+                }
+            }
+        };
+
+        let Some(line) = tokio::time::timeout(VISIT_LIMIT, next_request)
+            .await
+            .map_err(|_| Error::Ipc(format!("visit sent no request within {VISIT_LIMIT:?}")))??
+        else {
+            return Ok(());
+        };
+
+        let Ok(Frame::Request { id, method }) = serde_json::from_str::<Frame>(&line) else {
+            return Err(Error::Ipc(
+                "visit sent something other than a request".into(),
+            ));
+        };
+
+        let result = match method {
+            Method::Status => self.handle_method(method, &mut Vec::new()).await,
+            // The agent carries these out from its session with NervesHub,
+            // and between sessions they wait for the next one. A visit may not
+            // hold its place that long, so it is refused while the agent is
+            // between sessions, and otherwise stops waiting after its time,
+            // though a command already queued still runs.
+            Method::MarkValid | Method::Reboot { .. } => {
+                let connection = self.shared.lock().await.connection;
+
+                if matches!(connection, None | Some(ConnectionState::Disconnected)) {
+                    error(
+                        "not_connected",
+                        "the agent carries out mark_valid and reboot while connected \
+                         to NervesHub, and is not connected",
+                    )
+                } else {
+                    tokio::time::timeout(VISIT_LIMIT, self.handle_method(method, &mut Vec::new()))
+                        .await
+                        .unwrap_or_else(|_| {
+                            error(
+                                "not_connected",
+                                &format!(
+                                    "the agent did not get to this within {VISIT_LIMIT:?}; it \
+                                     carries out mark_valid and reboot while connected to \
+                                     NervesHub, and may still carry it out then"
+                                ),
+                            )
+                        })
+                }
+            }
+            _ => error(
+                "too_many_observers",
+                &format!(
+                    "{MAX_OBSERVERS} observers are already connected, so this connection \
+                     may only make one call to status, mark_valid or reboot"
+                ),
+            ),
+        };
+
+        // Bounded, so that a visitor that has stopped reading cannot keep its
+        // place by never taking the answer.
+        tokio::time::timeout(
+            VISIT_LIMIT,
+            write_line(write_half, &Frame::Response { id, result }),
+        )
+        .await
+        .map_err(|_| {
+            Error::Ipc(format!(
+                "visit did not take its answer within {VISIT_LIMIT:?}"
+            ))
+        })?
     }
 
     async fn handle_method(&self, method: Method, subscriptions: &mut Vec<String>) -> Response {
@@ -428,12 +640,95 @@ impl Ipc {
     }
 }
 
+/// The longest line an application may send.
+///
+/// A frame is a method name and a few short fields; the largest is a batch of
+/// metrics. This is generous for all of them and small enough that a client
+/// cannot make the agent hold much.
+const MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// Lines from a connection, none longer than [`MAX_LINE_BYTES`].
+///
+/// Used instead of tokio's `lines()`, which buffers until a newline however
+/// long that takes, so any client able to open the socket, observers included,
+/// could exhaust the device's memory and take down the process that updates
+/// it. A line over the limit is an error that ends the connection, since a
+/// stream that has lost its framing cannot recover.
+struct Lines<R> {
+    reader: BufReader<R>,
+    /// The line so far. Kept here rather than in `next_line` so that a call
+    /// dropped part-way through, as `select!` does, loses nothing.
+    partial: Vec<u8>,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> Lines<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader: BufReader::new(reader),
+            partial: Vec::new(),
+        }
+    }
+
+    /// The next line without its `\n` or `\r\n`, or `None` at the end.
+    ///
+    /// Errors on a line over [`MAX_LINE_BYTES`]; invalid UTF-8 is replaced, not
+    /// refused.
+    async fn next_line(&mut self) -> Result<Option<String>, Error> {
+        loop {
+            let available = self.reader.fill_buf().await?;
+
+            if available.is_empty() {
+                if self.partial.is_empty() {
+                    return Ok(None);
+                }
+
+                // A last line with no newline after it, as `lines()` gives.
+                return Ok(Some(self.take()));
+            }
+
+            let newline = available.iter().position(|byte| *byte == b'\n');
+            let taken = newline.unwrap_or(available.len());
+
+            self.partial.extend_from_slice(&available[..taken]);
+            self.reader.consume(taken + usize::from(newline.is_some()));
+
+            if self.partial.len() > MAX_LINE_BYTES {
+                return Err(Error::Ipc(format!(
+                    "client sent a line longer than {MAX_LINE_BYTES} bytes"
+                )));
+            }
+
+            if newline.is_some() {
+                return Ok(Some(self.take()));
+            }
+        }
+    }
+
+    fn take(&mut self) -> String {
+        let mut line = std::mem::take(&mut self.partial);
+
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+
+        String::from_utf8_lossy(&line).into_owned()
+    }
+}
+
 fn error(code: &str, message: &str) -> Response {
     Response::Err {
         error: ErrorBody {
             code: code.into(),
             message: message.into(),
         },
+    }
+}
+
+/// The answer to a `hello` the agent turns down.
+fn hello_refusal(code: &str, message: &str) -> Frame {
+    Frame::Response {
+        id: "hello".into(),
+        result: error(code, message),
     }
 }
 
@@ -449,9 +744,501 @@ async fn write_line(
     Ok(())
 }
 
+/// A directory only the agent can enter, to bind the socket in.
+///
+/// Beside the real socket, so the rename out of it cannot cross a filesystem.
+/// Removed when dropped, with whatever is still in it.
+struct Staging {
+    directory: PathBuf,
+    socket: PathBuf,
+}
+
+impl Staging {
+    fn create(path: &Path) -> Result<Self, Error> {
+        use std::os::unix::fs::DirBuilderExt;
+
+        // A short name of its own, not one built on the socket's: a socket
+        // path has about a hundred bytes to fit in.
+        let directory = path
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join(format!(".bind-{}", std::process::id()));
+
+        // Left by an agent killed part-way through, whose pid this one has.
+        let _ = std::fs::remove_dir_all(&directory);
+
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .map_err(|e| Error::Ipc(format!("creating {}: {e}", directory.display())))?;
+
+        Ok(Self {
+            socket: directory.join("s"),
+            directory,
+        })
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+/// The gid for `ipc.group`: a group name, or a number.
+fn gid_of(group: &str) -> Result<u32, Error> {
+    // u32::MAX is (gid_t)-1, which chown takes as "leave the group alone".
+    if let Some(gid) = group.parse::<u32>().ok().filter(|gid| *gid != u32::MAX) {
+        return Ok(gid);
+    }
+
+    let unknown = || Error::Ipc(format!("ipc.group {group:?} is not a group on this system"));
+
+    let name = std::ffi::CString::new(group).map_err(|_| unknown())?;
+    let mut buffer = vec![0u8; 1024];
+
+    loop {
+        // SAFETY: `entry` is plain data for getgrnam_r to fill in, `name` is
+        // NUL-terminated, and `buffer` is as long as it is said to be. On
+        // success `found` is either null or points at `entry`, and only the
+        // gid -- an integer, not one of its pointers -- is read from it.
+        let (status, gid) = unsafe {
+            let mut entry: libc::group = std::mem::zeroed();
+            let mut found: *mut libc::group = std::ptr::null_mut();
+
+            let status = libc::getgrnam_r(
+                name.as_ptr(),
+                &mut entry,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut found,
+            );
+
+            (status, (!found.is_null()).then_some(entry.gr_gid))
+        };
+
+        match (status, gid) {
+            (0, Some(gid)) => return Ok(gid),
+            // A group with more members than the buffer holds.
+            (libc::ERANGE, _) if buffer.len() < 1024 * 1024 => {
+                buffer.resize(buffer.len() * 4, 0);
+            }
+            (0, None) => return Err(unknown()),
+            // The lookup failed; the group may well exist.
+            (status, _) => {
+                return Err(Error::Ipc(format!(
+                    "looking up ipc.group {group:?}: {}",
+                    std::io::Error::from_raw_os_error(status)
+                )))
+            }
+        }
+    }
+}
+
 fn set_mode(path: &Path, mode: u32) -> Result<(), Error> {
     use std::os::unix::fs::PermissionsExt;
 
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
         .map_err(|e| Error::Ipc(format!("chmod {}: {e}", path.display())))
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lines_come_out_one_at_a_time() {
+        let mut lines = Lines::new(&b"one\ntwo\r\n\nlast"[..]);
+
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("one"));
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("two"));
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some(""));
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("last"));
+        assert_eq!(lines.next_line().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_line_with_no_end_is_refused() {
+        use tokio::io::AsyncReadExt;
+
+        let endless = tokio::io::repeat(b'x').take(64 * 1024 * 1024);
+        let mut lines = Lines::new(endless);
+
+        let error = lines.next_line().await.expect_err("should give up");
+
+        assert!(error.to_string().contains("longer than"), "{error}");
+        assert!(lines.partial.len() <= MAX_LINE_BYTES + 16 * 1024);
+    }
+
+    #[tokio::test]
+    async fn a_line_at_the_limit_is_fine() {
+        let mut input = vec![b'x'; MAX_LINE_BYTES];
+        input.push(b'\n');
+
+        let mut lines = Lines::new(&input[..]);
+
+        assert_eq!(
+            lines.next_line().await.unwrap().unwrap().len(),
+            MAX_LINE_BYTES
+        );
+    }
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+
+    use super::*;
+
+    fn shared() -> Arc<Mutex<Shared>> {
+        Arc::new(Mutex::new(Shared::default()))
+    }
+
+    /// The test process's own group is the one group it is certain to be
+    /// allowed to give a file to.
+    #[tokio::test]
+    async fn the_socket_gets_its_mode_and_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+
+        // SAFETY: getegid has no preconditions and cannot fail.
+        let gid = unsafe { libc::getegid() };
+
+        let _bound = Ipc::bind(&path, 0o660, Some(&gid.to_string()), shared())
+            .await
+            .unwrap();
+
+        let metadata = std::fs::metadata(&path).unwrap();
+
+        assert!(metadata.file_type().is_socket());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o660);
+        assert_eq!(metadata.gid(), gid);
+
+        // Nothing but the socket: the directory it was bound in is gone.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// Starting anyway would leave the socket with the agent's own group,
+    /// which is the outcome the setting exists to prevent.
+    #[tokio::test]
+    async fn an_unknown_group_stops_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+
+        let error = match Ipc::bind(&path, 0o660, Some("no-such-group-here"), shared()).await {
+            Ok(_) => panic!("bound with a group that does not exist"),
+            Err(e) => e,
+        };
+
+        assert!(error.to_string().contains("no-such-group-here"), "{error}");
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_stale_socket_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert!(path.exists());
+
+        let _bound = Ipc::bind(&path, 0o600, None, shared()).await.unwrap();
+
+        assert!(UnixStream::connect(&path).await.is_ok());
+    }
+
+    #[test]
+    fn a_group_is_found_by_name() {
+        // Group 0 is `root` on Linux and `wheel` on macOS and the BSDs.
+        let zero = std::fs::read_to_string("/etc/group")
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .find_map(|line| {
+                let mut fields = line.split(':');
+                let name = fields.next()?;
+                let gid = fields.nth(1)?;
+
+                (gid == "0").then(|| name.to_string())
+            })
+            .expect("/etc/group should name group 0");
+
+        assert_eq!(gid_of(&zero).unwrap(), 0);
+        assert_eq!(gid_of("1234").unwrap(), 1234);
+        // Which chown would take as "leave the group alone", not as a group.
+        assert!(gid_of(&u32::MAX.to_string()).is_err());
+        assert!(gid_of("no-such-group-here").is_err());
+    }
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+
+    async fn bound(dir: &Path) -> PathBuf {
+        bound_with(dir, Shared::default()).await
+    }
+
+    /// Bound with `shared` as the agent's state. Nothing takes its commands.
+    async fn bound_with(dir: &Path, shared: Shared) -> PathBuf {
+        let path = dir.join("agent.sock");
+        let shared = Arc::new(Mutex::new(shared));
+
+        let (ipc, commands) = Ipc::bind(&path, 0o600, None, shared).await.unwrap();
+
+        // Kept for the life of the test: the accept loop owns the listener,
+        // and these own the channels it answers on.
+        std::mem::forget((ipc, commands));
+
+        path
+    }
+
+    /// An observer that subscribes to something, and so means to stay.
+    const WATCHING: &str =
+        r#"{"type":"hello","name":"t","role":"observer","api":1,"subscribe":["connection"]}"#;
+
+    /// An observer that subscribes to nothing, as `agent-ctl status` is.
+    const CALLING: &str = r#"{"type":"hello","name":"t","role":"observer","api":1}"#;
+
+    const CONTROLLER: &str = r#"{"type":"hello","name":"t","role":"controller","api":1}"#;
+
+    /// Say `greeting` and return the agent's answer.
+    async fn hello(path: &Path, greeting: &str) -> Option<String> {
+        connected(path, greeting).await.map(|(_, answer)| answer)
+    }
+
+    /// The same, keeping the connection, which holds its place while it lives.
+    async fn connected(path: &Path, greeting: &str) -> Option<(UnixStream, String)> {
+        let mut stream = UnixStream::connect(path).await.ok()?;
+
+        stream
+            .write_all(format!("{greeting}\n").as_bytes())
+            .await
+            .ok()?;
+
+        let answer = read_line(&mut stream).await?;
+
+        Some((stream, answer))
+    }
+
+    /// Take every observer's place, with connections that have each said
+    /// hello, or the deadline for it would free the place. Each holds its
+    /// place for as long as it is kept.
+    async fn fill_observers(path: &Path) -> Vec<(UnixStream, String)> {
+        let mut held = Vec::new();
+
+        for _ in 0..MAX_OBSERVERS {
+            held.push(
+                connected(path, WATCHING)
+                    .await
+                    .expect("an observer's place"),
+            );
+        }
+
+        held
+    }
+
+    /// The next line from the agent, or `None` if there is none before a
+    /// visit would have run out of time twice over.
+    async fn read_line(stream: &mut UnixStream) -> Option<String> {
+        // A byte at a time, so that nothing past the newline is taken from
+        // the stream.
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+
+        let read = async {
+            use tokio::io::AsyncReadExt;
+
+            while stream.read_exact(&mut byte).await.is_ok() {
+                if byte[0] == b'\n' {
+                    break;
+                }
+
+                line.push(byte[0]);
+            }
+        };
+
+        tokio::time::timeout(VISIT_LIMIT * 2, read).await.ok()?;
+
+        let line = String::from_utf8(line).ok()?;
+
+        (!line.is_empty()).then_some(line)
+    }
+
+    /// Observers can stay connected indefinitely, so they are not allowed to
+    /// hold every connection between them.
+    #[tokio::test]
+    async fn observers_cannot_keep_the_controller_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = bound(dir.path()).await;
+
+        let mut held = fill_observers(&path).await;
+
+        // Observers have no more places, and are told so.
+        let refused = hello(&path, WATCHING).await.unwrap();
+        assert!(refused.contains("too_many_observers"), "{refused}");
+
+        // The controller still gets in, which is what the difference between
+        // the two limits is for.
+        let controller = connected(&path, CONTROLLER).await;
+        assert!(controller.is_some(), "observers kept the controller out");
+
+        // And an observer does once one of the others has gone.
+        held.pop();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let welcomed = hello(&path, WATCHING).await.unwrap();
+        assert!(welcomed.contains("welcome"), "{welcomed}");
+    }
+
+    /// Whether the agent has closed `stream` within `within`.
+    async fn closed(stream: &mut UnixStream, within: std::time::Duration) -> bool {
+        use tokio::io::AsyncReadExt;
+
+        let mut rest = Vec::new();
+
+        matches!(
+            tokio::time::timeout(within, stream.read_to_end(&mut rest)).await,
+            Ok(Ok(0))
+        )
+    }
+
+    async fn request(stream: &mut UnixStream, method: &str) -> String {
+        let request = format!("{{\"type\":\"request\",\"id\":\"1\",{method}}}\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+
+        read_line(stream).await.expect("an answer")
+    }
+
+    /// `agent-ctl mark-valid` says hello as an observer that subscribes to
+    /// nothing, so with every observer's place taken it is let in on a visit.
+    #[tokio::test]
+    async fn a_one_off_command_gets_in_past_the_observer_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = bound(dir.path()).await;
+
+        let _held = fill_observers(&path).await;
+
+        let mut visits = Vec::new();
+        for _ in 0..MAX_VISITORS {
+            let (visit, welcome) = connected(&path, CALLING).await.expect("a visit");
+            assert!(welcome.contains("welcome"), "{welcome}");
+
+            visits.push(visit);
+        }
+
+        // Visits have a limit of their own, which leaves the controller its
+        // place.
+        let refused = hello(&path, CALLING).await.unwrap();
+        assert!(refused.contains("too_many_observers"), "{refused}");
+
+        let controller = connected(&path, CONTROLLER).await;
+        assert!(controller.is_some(), "visits kept the controller out");
+
+        let [called, staying, silent] = &mut visits[..] else {
+            panic!("expected {MAX_VISITORS} visits");
+        };
+
+        // A visit can do what it came for, and is closed once it has, long
+        // before its time runs out.
+        let status = request(called, r#""method":"status""#).await;
+        assert!(status.contains("pending_validation"), "{status}");
+        assert!(
+            closed(called, VISIT_LIMIT / 2).await,
+            "the visit stayed open"
+        );
+
+        // One that means to stay is told it cannot, rather than being let in
+        // and later cut off.
+        let refused = request(
+            staying,
+            r#""method":"subscribe","params":{"events":["connection"]}"#,
+        )
+        .await;
+        assert!(refused.contains("too_many_observers"), "{refused}");
+        assert!(
+            closed(staying, VISIT_LIMIT / 2).await,
+            "the visit stayed open"
+        );
+
+        // The agent carries out `mark_valid` from its session with NervesHub,
+        // which it does not have here, and a visit is not kept waiting for one.
+        let (mut marking, _) = connected(&path, CALLING).await.expect("a visit");
+        let asked = tokio::time::Instant::now();
+        let refused = request(&mut marking, r#""method":"mark_valid""#).await;
+        assert!(refused.contains("not_connected"), "{refused}");
+        assert!(
+            asked.elapsed() < VISIT_LIMIT / 2,
+            "the visit was kept waiting"
+        );
+
+        // And one that asks nothing gives its place up when its time is out.
+        assert!(
+            closed(silent, VISIT_LIMIT * 2).await,
+            "the visit never ended"
+        );
+    }
+
+    /// Connected, but with nothing taking the agent's commands, as when its
+    /// session has just ended, a visit's `mark_valid` is given up on rather
+    /// than holding the place until the next session.
+    #[tokio::test]
+    async fn a_visit_is_not_kept_waiting_on_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Shared {
+            connection: Some(ConnectionState::Connected),
+            ..Shared::default()
+        };
+        let path = bound_with(dir.path(), shared).await;
+
+        let _held = fill_observers(&path).await;
+
+        let (mut visit, _) = connected(&path, CALLING).await.expect("a visit");
+        let refused = request(&mut visit, r#""method":"mark_valid""#).await;
+        assert!(refused.contains("not_connected"), "{refused}");
+        assert!(
+            closed(&mut visit, VISIT_LIMIT / 2).await,
+            "the visit stayed open"
+        );
+    }
+
+    /// A controller that hangs up before its welcome can be written does not
+    /// keep the controller slot from the next.
+    #[tokio::test]
+    async fn a_controller_gone_before_its_welcome_gives_the_slot_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = bound(dir.path()).await;
+
+        let mut gone = UnixStream::connect(&path).await.unwrap();
+        gone.write_all(format!("{CONTROLLER}\n").as_bytes())
+            .await
+            .unwrap();
+        drop(gone);
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let welcomed = hello(&path, CONTROLLER).await.unwrap();
+        assert!(welcomed.contains("welcome"), "{welcomed}");
+    }
+
+    /// A connection that never says hello gives its place up.
+    #[tokio::test]
+    async fn a_connection_that_never_says_hello_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = bound(dir.path()).await;
+
+        let mut silent = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            silent.push(UnixStream::connect(&path).await.unwrap());
+        }
+
+        // Every place is taken by something that has said nothing. They are
+        // still open on this side; it is the agent that lets go of them.
+        tokio::time::sleep(HELLO_TIMEOUT * 2).await;
+
+        let welcomed = hello(&path, WATCHING).await.unwrap();
+        assert!(welcomed.contains("welcome"), "{welcomed}");
+
+        drop(silent);
+    }
 }
