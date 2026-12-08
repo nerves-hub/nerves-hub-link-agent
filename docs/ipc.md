@@ -58,7 +58,7 @@ format it does not understand.
 | --- | --- |
 | `status` | connection state, identifier, running firmware, update in flight, whether validation is still owed |
 | `mark_valid` | `{}` |
-| `reboot` | `{}`, after which the agent tells NervesHub and reboots. Refused with `reboot_refused` while an update is being installed |
+| `reboot` | `{}`, after which the agent reboots, telling NervesHub first if it has a session. Refused with `reboot_refused` while an update is being installed |
 | `subscribe` | `{}` |
 | `metrics` | `{}` |
 
@@ -85,12 +85,11 @@ connection to NervesHub.
 Errors carry a stable code:
 
 ```json
-{"type":"response","id":"1","error":{"code":"not_connected","message":"no session with the server"}}
+{"type":"response","id":"1","error":{"code":"reboot_refused","message":"an install is in progress; ask again once it has finished"}}
 ```
 
-`not_connected`, `unknown_method`, `controller_taken`, `too_many_observers`,
-`unsupported`, `mark_valid_failed`, `reboot_refused`, `agent_stopping`,
-`agent_busy`.
+`unknown_method`, `controller_taken`, `too_many_observers`, `unsupported`,
+`mark_valid_failed`, `reboot_refused`, `agent_stopping`, `agent_busy`.
 
 ## Agent → application
 

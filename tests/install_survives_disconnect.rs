@@ -90,6 +90,9 @@ enum HangUp {
     /// Once the device reports how the install ended, so the rejoin comes with
     /// nothing installing.
     AfterInstall,
+    /// As `MidInstall`, and then it refuses every connection after, so the
+    /// install ends with the device offline.
+    ForGood,
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -173,6 +176,99 @@ async fn the_agent_reconnects_while_an_install_is_still_running() {
         "the install did not finish: {} is missing",
         installed.display()
     );
+}
+
+/// An application's reboot is refused while an install is writing, as an
+/// operator's is, and only then. An install that has finished has written all
+/// it will, so it is no reason to wait, though here the device is offline and
+/// cannot report how the install went yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_application_reboot_waits_only_for_a_running_install() {
+    let work = scratch("reboot-mid-install");
+    let firmware = write_firmware(&work);
+
+    let (firmware_url, _http) = serve_file(&firmware).await;
+    let (events, mut seen) = mpsc::unbounded_channel();
+    let ws_port = fake_nerveshub(firmware_url, events, HangUp::ForGood, None).await;
+
+    let config = config(&work, ws_port, Device::default());
+    let socket = config.ipc.socket.clone();
+    let tool = Tool::build(&config.update_tool).expect("sandbox tool");
+    let mut agent = Agent::new(config, "agent-test-05".into(), tool)
+        .await
+        .expect("agent");
+
+    let mut log = Vec::new();
+
+    tokio::select! {
+        outcome = agent.run() => panic!("the agent stopped: {outcome:?}"),
+
+        accepted = tokio::time::timeout(PATIENCE, async {
+            // The first progress report: the install is provably running.
+            collect_until(&mut seen, &mut log, |event| matches!(event, Seen::Progress(..))).await;
+
+            let refused = reboot(&socket).await;
+            assert!(refused.contains("reboot_refused"), "{refused}");
+
+            // And then until it is not, which is once the install is over.
+            loop {
+                let answer = reboot(&socket).await;
+
+                if !answer.contains("reboot_refused") {
+                    return answer;
+                }
+
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }) => {
+            let answer = accepted.unwrap_or_else(|_| {
+                panic!("a reboot was still refused after {PATIENCE:?}; got as far as {log:?}")
+            });
+
+            assert!(!answer.contains("\"error\""), "{answer}");
+        }
+    }
+
+    let installed = work.join("sandbox").join(format!("{TARGET_UUID}.fw"));
+    assert!(
+        installed.exists(),
+        "a reboot was accepted before the install finished: {} is missing",
+        installed.display()
+    );
+
+    log.extend(drain(&mut seen));
+    assert!(
+        !log.iter()
+            .any(|event| matches!(event, Seen::Joined(connection, ..) if *connection > 1)),
+        "the device got a session back, so this says nothing about offline: {log:?}"
+    );
+}
+
+/// Ask for a reboot on the agent's socket, as `agent-ctl reboot` does, and
+/// return the answer.
+async fn reboot(socket: &Path) -> String {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let stream = tokio::net::UnixStream::connect(socket)
+        .await
+        .expect("the agent's socket");
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+
+    let hello = json!({ "type": "hello", "name": "test", "role": "observer", "api": 1 });
+    let request = json!({ "type": "request", "id": "1", "method": "reboot", "params": {} });
+    write
+        .write_all(format!("{hello}\n{request}\n").as_bytes())
+        .await
+        .unwrap();
+
+    while let Some(line) = lines.next_line().await.unwrap() {
+        if line.contains("\"response\"") {
+            return line;
+        }
+    }
+
+    panic!("the agent hung up without answering");
 }
 
 /// Once an install has reported how it went, there is nothing left for
@@ -324,6 +420,12 @@ async fn fake_nerveshub(
         while let Ok((stream, _)) = listener.accept().await {
             connection += 1;
 
+            // Offline from here on: the port answers, but no websocket does.
+            if hang_up == HangUp::ForGood && connection > 1 {
+                drop(stream);
+                continue;
+            }
+
             let events = events.clone();
             let firmware_url = firmware_url.clone();
 
@@ -379,7 +481,9 @@ async fn fake_nerveshub(
                             // progress rather than sleeping means the install is
                             // provably underway when the socket goes, on a slow
                             // machine as well as a fast one.
-                            if hang_up == HangUp::MidInstall && connection == 1 {
+                            if matches!(hang_up, HangUp::MidInstall | HangUp::ForGood)
+                                && connection == 1
+                            {
                                 let _ = events.send(Seen::Dropped(connection));
                                 return;
                             }

@@ -1153,7 +1153,7 @@ mod connection_tests {
     }
 
     /// The agent answers `mark_valid` with or without a session, so a visit's
-    /// is passed on whatever the state of the connection, here none at all.
+    /// request is passed on even with no connection at all.
     #[tokio::test]
     async fn a_visit_can_mark_a_boot_valid_without_a_session() {
         let dir = tempfile::tempdir().unwrap();

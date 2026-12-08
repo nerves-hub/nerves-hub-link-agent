@@ -393,7 +393,7 @@ impl Agent {
                 tokio::select! {
                     _ = &mut backoff => break,
                     command = self.commands.recv() => match command {
-                        Some(command) => self.serve_offline(command).await,
+                        Some(command) => self.answer(command, None).await,
                         None => return Ok(()),
                     },
                 }
@@ -414,7 +414,7 @@ impl Agent {
             tokio::select! {
                 connected = &mut connecting => break connected?,
                 command = self.commands.recv() => match command {
-                    Some(command) => self.serve_offline(command).await,
+                    Some(command) => self.answer(command, None).await,
                     None => return Ok(()),
                 },
             }
@@ -526,8 +526,10 @@ impl Agent {
                             );
                             self.set_connection(ConnectionState::Connected).await;
 
-                            if std::mem::take(&mut self.validation_unreported) {
-                                let _ = transport.send(&link.firmware_validated()).await;
+                            if std::mem::take(&mut self.validation_unreported)
+                                && transport.send(&link.firmware_validated()).await.is_err()
+                            {
+                                self.validation_unreported = true;
                             }
 
                             // Extensions are not joined here. The platform
@@ -761,67 +763,52 @@ impl Agent {
                 }
 
                 command = self.commands.recv() => {
-                    match command {
-                        Some(Command::MarkValid(reply)) => {
-                            let result = match self.tool.as_mut() {
-                                Some(tool) => tool.mark_valid().map_err(|e| e.to_string()),
-                                // Marking a boot good while an install is
-                                // writing the other slot is not something to
-                                // guess at.
-                                None => Err("an install is in progress".to_string()),
-                            };
+                    let Some(command) = command else {
+                        return Ok(());
+                    };
 
-                            if result.is_ok() {
-                                let _ = transport.send(&link.firmware_validated()).await;
-                                self.ipc.update_shared(|s| s.pending_validation = false).await;
-                            }
-
-                            let _ = reply.send(result);
-                        }
-
-                        Some(Command::Reboot { reason, reply }) => {
-                            // Same rule as an operator's reboot: rebooting now
-                            // would leave a half-written slot. Unlike the
-                            // operator, the application is waiting for an
-                            // answer, so it is told and can ask again.
-                            if self.install.is_some() {
-                                log::warn!(
-                                    "an application asked to reboot mid-install; refusing until it finishes"
-                                );
-
-                                let _ = reply.send(Err(
-                                    "an install is in progress; ask again once it has finished".into(),
-                                ));
-                            } else {
-                                let _ = reply.send(Ok(()));
-                                let _ = transport.send(&link.rebooting()).await;
-                                self.reboot(reason.as_deref().unwrap_or("an application asked")).await;
-                            }
-                        }
-
-                        None => return Ok(()),
-                    }
+                    self.answer(command, Some((&mut link, &mut transport))).await;
                 }
             }
         }
     }
 
-    /// Answer an application while there is no session.
+    /// Answer an application, with a session or without one.
     ///
-    /// The same answers the session loop gives, without the part that tells
-    /// NervesHub. Neither marking a boot valid nor rebooting needs the
-    /// network, and a device that has lost it is the one most likely to be
-    /// asked for either.
-    async fn serve_offline(&mut self, command: Command) {
+    /// Neither marking a boot valid nor rebooting needs the network, and a
+    /// device that has lost it is the one most likely to be asked for either.
+    /// With a session NervesHub is told too. Without one, a validation is told
+    /// on the next join, and a reboot goes unannounced.
+    async fn answer(&mut self, command: Command, session: Option<(&mut Link, &mut Transport)>) {
         match command {
             Command::MarkValid(reply) => {
+                let installing = self.installing();
+
                 let result = match self.tool.as_mut() {
                     Some(tool) => tool.mark_valid().map_err(|e| e.to_string()),
-                    None => Err("an install is in progress".to_string()),
+                    // Marking a boot good while an install is writing the
+                    // other slot is not something to guess at.
+                    None if installing => Err("an install is in progress".to_string()),
+                    // An install that has finished keeps the tool until a
+                    // session reports how it went.
+                    None => Err(
+                        "the last install is settled once the agent reaches NervesHub; ask again then"
+                            .to_string(),
+                    ),
                 };
 
                 if result.is_ok() {
-                    self.validation_unreported = true;
+                    let told = match session {
+                        Some((link, transport)) => {
+                            transport.send(&link.firmware_validated()).await.is_ok()
+                        }
+                        None => false,
+                    };
+
+                    if !told {
+                        self.validation_unreported = true;
+                    }
+
                     self.ipc
                         .update_shared(|s| s.pending_validation = false)
                         .await;
@@ -831,7 +818,10 @@ impl Agent {
             }
 
             Command::Reboot { reason, reply } => {
-                if self.install.is_some() {
+                // Same rule as an operator's reboot: rebooting now would leave
+                // a half-written slot. Unlike the operator, the application is
+                // waiting for an answer, so it is told and can ask again.
+                if self.installing() {
                     log::warn!(
                         "an application asked to reboot mid-install; refusing until it finishes"
                     );
@@ -841,11 +831,25 @@ impl Agent {
                     ));
                 } else {
                     let _ = reply.send(Ok(()));
+
+                    if let Some((link, transport)) = session {
+                        let _ = transport.send(&link.rebooting()).await;
+                    }
+
                     self.reboot(reason.as_deref().unwrap_or("an application asked"))
                         .await;
                 }
             }
         }
+    }
+
+    /// Whether an install is still writing. One that has finished stays in
+    /// `install` until a session reports how it went, but it has written all
+    /// it will, so it is no reason to hold off a reboot.
+    fn installing(&self) -> bool {
+        self.install
+            .as_ref()
+            .is_some_and(|install| !install.task.is_finished())
     }
 
     /// Run a support script without blocking the loop.

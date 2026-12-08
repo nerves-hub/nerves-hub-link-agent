@@ -1,10 +1,9 @@
 //! An application is answered whether or not the agent has a session.
 //!
-//! Only the session loop used to read what applications asked for, so on a
-//! device with no network `mark_valid` and `reboot` waited for a connection
-//! that might never come. Marking a boot valid is the one that matters: a
-//! device that cannot reach NervesHub must still be able to keep the firmware
-//! it just booted.
+//! On a device with no network, `mark_valid` and `reboot` must not wait for a
+//! connection that might never come. Marking a boot valid is the one that
+//! matters: a device that cannot reach NervesHub must still be able to keep
+//! the firmware it just booted.
 
 #![cfg(feature = "sandbox")]
 
