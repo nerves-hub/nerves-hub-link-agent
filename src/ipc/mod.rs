@@ -343,7 +343,15 @@ impl Ipc {
 
         let update_tool = self.shared.lock().await.update_tool.clone();
 
-        write_line(
+        if visiting {
+            log::info!("ipc: {name} connected as {role:?}, for one request");
+        } else {
+            log::info!("ipc: {name} connected as {role:?}");
+        }
+
+        // Not `?`: a controller that is gone before its welcome is written
+        // still has to give the controller slot back below.
+        let welcomed = write_line(
             &mut write_half,
             &Frame::Welcome {
                 agent_version: env!("CARGO_PKG_VERSION").into(),
@@ -352,17 +360,15 @@ impl Ipc {
                 update_tool,
             },
         )
-        .await?;
+        .await;
 
-        let result = if visiting {
-            log::info!("ipc: {name} connected as {role:?}, for one request");
-
-            self.visit(&mut lines, &mut write_half).await
-        } else {
-            log::info!("ipc: {name} connected as {role:?}");
-
-            self.pump(&mut lines, &mut write_half, controller_rx, subscriptions)
-                .await
+        let result = match welcomed {
+            Err(e) => Err(e),
+            Ok(()) if visiting => self.visit(&mut lines, &mut write_half).await,
+            Ok(()) => {
+                self.pump(&mut lines, &mut write_half, controller_rx, subscriptions)
+                    .await
+            }
         };
 
         if role == Role::Controller {
@@ -496,8 +502,34 @@ impl Ipc {
         };
 
         let result = match method {
-            Method::Status | Method::MarkValid | Method::Reboot { .. } => {
-                self.handle_method(method, &mut Vec::new()).await
+            Method::Status => self.handle_method(method, &mut Vec::new()).await,
+            // The agent carries these out from its session with NervesHub,
+            // and between sessions they wait for the next one. A visit may not
+            // hold its place that long, so it is refused while the agent is
+            // between sessions, and given up on after its time otherwise.
+            Method::MarkValid | Method::Reboot { .. } => {
+                let connection = self.shared.lock().await.connection;
+
+                if matches!(connection, None | Some(ConnectionState::Disconnected)) {
+                    error(
+                        "not_connected",
+                        "the agent carries out mark_valid and reboot while connected \
+                         to NervesHub, and is not connected",
+                    )
+                } else {
+                    tokio::time::timeout(VISIT_LIMIT, self.handle_method(method, &mut Vec::new()))
+                        .await
+                        .unwrap_or_else(|_| {
+                            error(
+                                "not_connected",
+                                &format!(
+                                    "the agent did not get to this within {VISIT_LIMIT:?}; it \
+                                     carries out mark_valid and reboot while connected to \
+                                     NervesHub, and may still carry it out then"
+                                ),
+                            )
+                        })
+                }
             }
             _ => error(
                 "too_many_observers",
@@ -926,8 +958,13 @@ mod connection_tests {
     use super::*;
 
     async fn bound(dir: &Path) -> PathBuf {
+        bound_with(dir, Shared::default()).await
+    }
+
+    /// Bound with `shared` as the agent's state. Nothing takes its commands.
+    async fn bound_with(dir: &Path, shared: Shared) -> PathBuf {
         let path = dir.join("agent.sock");
-        let shared = Arc::new(Mutex::new(Shared::default()));
+        let shared = Arc::new(Mutex::new(shared));
 
         let (ipc, commands) = Ipc::bind(&path, 0o600, None, shared).await.unwrap();
 
@@ -966,8 +1003,8 @@ mod connection_tests {
         Some((stream, answer))
     }
 
-    /// The next line from the agent, or `None` if there is none within two
-    /// seconds.
+    /// The next line from the agent, or `None` if there is none before a
+    /// visit would have run out of time twice over.
     async fn read_line(stream: &mut UnixStream) -> Option<String> {
         // A byte at a time, so that nothing past the newline is taken from
         // the stream.
@@ -986,9 +1023,7 @@ mod connection_tests {
             }
         };
 
-        tokio::time::timeout(std::time::Duration::from_secs(2), read)
-            .await
-            .ok()?;
+        tokio::time::timeout(VISIT_LIMIT * 2, read).await.ok()?;
 
         let line = String::from_utf8(line).ok()?;
 
@@ -1106,11 +1141,71 @@ mod connection_tests {
             "the visit stayed open"
         );
 
+        // The agent carries out `mark_valid` from its session with NervesHub,
+        // which it does not have here, and a visit is not kept waiting for one.
+        let (mut marking, _) = connected(&path, CALLING).await.expect("a visit");
+        let asked = tokio::time::Instant::now();
+        let refused = request(&mut marking, r#""method":"mark_valid""#).await;
+        assert!(refused.contains("not_connected"), "{refused}");
+        assert!(
+            asked.elapsed() < VISIT_LIMIT / 2,
+            "the visit was kept waiting"
+        );
+
         // And one that asks nothing gives its place up when its time is out.
         assert!(
             closed(silent, VISIT_LIMIT * 2).await,
             "the visit never ended"
         );
+    }
+
+    /// Connected, but with nothing taking the agent's commands, as when its
+    /// session has just ended, a visit's `mark_valid` is given up on rather
+    /// than holding the place until the next session.
+    #[tokio::test]
+    async fn a_visit_is_not_kept_waiting_on_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Shared {
+            connection: Some(ConnectionState::Connected),
+            ..Shared::default()
+        };
+        let path = bound_with(dir.path(), shared).await;
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_OBSERVERS {
+            held.push(
+                connected(&path, WATCHING)
+                    .await
+                    .expect("an observer's place"),
+            );
+        }
+
+        let (mut visit, _) = connected(&path, CALLING).await.expect("a visit");
+        let refused = request(&mut visit, r#""method":"mark_valid""#).await;
+        assert!(refused.contains("not_connected"), "{refused}");
+        assert!(
+            closed(&mut visit, VISIT_LIMIT / 2).await,
+            "the visit stayed open"
+        );
+    }
+
+    /// A controller that hangs up before its welcome can be written does not
+    /// keep the controller slot from the next.
+    #[tokio::test]
+    async fn a_controller_gone_before_its_welcome_gives_the_slot_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = bound(dir.path()).await;
+
+        let mut gone = UnixStream::connect(&path).await.unwrap();
+        gone.write_all(format!("{CONTROLLER}\n").as_bytes())
+            .await
+            .unwrap();
+        drop(gone);
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let welcomed = hello(&path, CONTROLLER).await.unwrap();
+        assert!(welcomed.contains("welcome"), "{welcomed}");
     }
 
     /// A connection that never says hello gives its place up.

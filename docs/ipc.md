@@ -40,7 +40,9 @@ it. A connection that has not sent it within 10 seconds is closed.
   in on one of three places kept for it, for a single `status`, `mark_valid`
   or `reboot`. Any other method is answered with `too_many_observers`. The
   connection is closed after the answer, or after 10 seconds if no request
-  comes.
+  comes. The agent carries out `mark_valid` and `reboot` while it is
+  connected to NervesHub, so a visit is answered `not_connected` while it is
+  not, or if the agent has not got to the request within 10 seconds.
 - **controller** — additionally answers `update_available` and `reboot_request`.
   **At most one.** A second is refused with `controller_taken` rather than
   replacing the first: two processes each believing they decide whether the
