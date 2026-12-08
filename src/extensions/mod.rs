@@ -102,6 +102,66 @@ const VERSION: &str = "0.0.1";
 /// rather than having its batches dropped somewhere it cannot see.
 const LOGGING_VERSION: &str = "0.1.0";
 
+/// How long a configured command gets to answer for an extension.
+///
+/// These run inside the session loop, which owes the server a heartbeat every
+/// `heartbeat_interval_secs` and is the only thing listening for an update. A
+/// GPS helper waiting on a fix that is not coming, or a VPN CLI waiting on a
+/// daemon that is not running, must not be able to hold that up.
+pub const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Run a configured shell command, giving up after [`COMMAND_TIMEOUT`].
+///
+/// The command and everything it started are killed if it overruns, and if
+/// the caller goes away first.
+pub(crate) async fn run_command(command: &str) -> Result<std::process::Output, String> {
+    run_command_within(command, COMMAND_TIMEOUT).await
+}
+
+async fn run_command_within(
+    command: &str,
+    limit: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    let mut shell = tokio::process::Command::new("sh");
+
+    shell
+        .arg("-c")
+        .arg(command)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    // Its own group, so that giving up takes the whole command with it.
+    // `kill_on_drop` signals the shell alone, and what hangs in
+    // `tailscale status | jq` is not the shell.
+    #[cfg(unix)]
+    shell.process_group(0);
+
+    let child = shell
+        .spawn()
+        .map_err(|e| format!("running {command:?}: {e}"))?;
+
+    // For a caller that goes away mid-command, which the timeout below never
+    // sees.
+    let mut group = crate::process_group::Group::of(&child);
+
+    match tokio::time::timeout(limit, child.wait_with_output()).await {
+        Ok(finished) => {
+            group.reaped();
+
+            finished.map_err(|e| format!("running {command:?}: {e}"))
+        }
+        Err(_) => {
+            group.kill();
+
+            Err(format!(
+                "{command:?} did not finish within {limit:?} and was killed"
+            ))
+        }
+    }
+}
+
 /// Whether to offer `key`, given what the platform advertised.
 ///
 /// Anything that is not a map of key to versions is treated as no
@@ -284,7 +344,47 @@ impl Extensions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::config::{ExtensionToggle, Extensions as Config};
+
+    #[tokio::test]
+    async fn a_command_that_hangs_is_given_up_on() {
+        let error = run_command_within("sleep 600", std::time::Duration::from_millis(200))
+            .await
+            .expect_err("should time out");
+
+        assert!(error.contains("did not finish"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_command_that_answers_is_returned() {
+        let output = run_command("printf hello").await.unwrap();
+
+        assert_eq!(output.stdout, b"hello");
+    }
+
+    /// What hangs is rarely the shell. It is the thing the shell started.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn giving_up_takes_the_whole_command_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+
+        let command = format!("sleep 600 & echo $! > {}; wait", pidfile.display());
+
+        // Seconds, so a shell slow to start still gets as far as the sleep
+        // before the limit.
+        let mut running = Box::pin(run_command_within(
+            &command,
+            std::time::Duration::from_secs(3),
+        ));
+        let pid = crate::process_group::pid_while_running(running.as_mut(), &pidfile).await;
+
+        let error = running.await.expect_err("should time out");
+        assert!(error.contains("did not finish"), "{error}");
+
+        crate::process_group::assert_gone(&pid, "the command").await;
+    }
 
     fn config(health: bool, shell: bool) -> Config {
         Config {

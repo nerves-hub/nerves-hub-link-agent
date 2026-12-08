@@ -23,8 +23,9 @@ name = "fwup"
 device = "/dev/mmcblk0"
 task = "upgrade"
 binary = "/usr/bin/fwup"
-# NervesHub verified the archive at upload, which says nothing about the bytes
-# that reached this device. Set this to the public half of your signing key.
+# Required: without it the agent refuses every update. NervesHub verified the
+# archive at upload, which says nothing about the bytes that reached this
+# device. Set this to the public half of your signing key.
 # public_key = "..."
 # Required for fwup: without it the agent cannot mark a boot valid, and an
 # unvalidated slot is rolled back. See docs/fwup.md.

@@ -93,28 +93,54 @@ pub struct Ipc {
 impl Ipc {
     /// Bind the socket and start accepting.
     ///
-    /// A stale socket file from a killed agent is removed first: refusing to
+    /// A stale socket file from a killed agent is replaced: refusing to
     /// start until someone deletes a file is a bad trade for a device in the
     /// field, and the socket is not a lock.
+    ///
+    /// The socket is bound inside a private directory, given its mode and
+    /// group there, and only then renamed into place, so it is never reachable
+    /// with umask-derived permissions or the agent's own group. A `group` that
+    /// does not resolve, or that the agent may not chown to, is an error.
     pub async fn bind(
         path: &Path,
         mode: u32,
+        group: Option<&str>,
         shared: Arc<Mutex<Shared>>,
     ) -> Result<(Self, mpsc::Receiver<Command>), Error> {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await.ok();
         }
 
-        if path.exists() {
-            tokio::fs::remove_file(path).await.map_err(|e| {
-                Error::Ipc(format!("removing stale socket {}: {e}", path.display()))
+        // Looked up before anything is created, so a group that does not
+        // exist stops the agent with nothing left behind.
+        let gid = group.map(gid_of).transpose()?;
+
+        let staging = Staging::create(path)?;
+
+        // Listening from here on, which is why it happens where nothing else
+        // can reach: a connection made before the mode was final would sit in
+        // the backlog and be served after the rename.
+        let listener = UnixListener::bind(&staging.socket)
+            .map_err(|e| Error::Ipc(format!("binding {}: {e}", path.display())))?;
+
+        if let Some(gid) = gid {
+            std::os::unix::fs::chown(&staging.socket, None, Some(gid)).map_err(|e| {
+                Error::Ipc(format!(
+                    "giving {} to group {}: {e}",
+                    path.display(),
+                    group.unwrap_or_default()
+                ))
             })?;
         }
 
-        let listener = UnixListener::bind(path)
-            .map_err(|e| Error::Ipc(format!("binding {}: {e}", path.display())))?;
+        set_mode(&staging.socket, mode)?;
 
-        set_mode(path, mode)?;
+        // The rename replaces a stale socket from a killed agent in the same
+        // step, so there is no moment with nothing at `path` either.
+        std::fs::rename(&staging.socket, path)
+            .map_err(|e| Error::Ipc(format!("placing {}: {e}", path.display())))?;
+
+        drop(staging);
 
         let (events, _) = tokio::sync::broadcast::channel(64);
         let (commands, command_rx) = mpsc::channel(8);
@@ -206,7 +232,7 @@ impl Ipc {
 
     async fn serve(&self, stream: UnixStream) -> Result<(), Error> {
         let (read_half, mut write_half) = stream.into_split();
-        let mut lines = BufReader::new(read_half).lines();
+        let mut lines = Lines::new(read_half);
 
         // Nothing is accepted before `hello`, so the role is known before the
         // connection can do anything that depends on it.
@@ -331,7 +357,7 @@ impl Ipc {
 
     async fn pump(
         &self,
-        lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+        lines: &mut Lines<tokio::net::unix::OwnedReadHalf>,
         write_half: &mut tokio::net::unix::OwnedWriteHalf,
         mut controller_rx: Option<mpsc::Receiver<Pending>>,
         subscriptions: Vec<String>,
@@ -482,6 +508,81 @@ impl Ipc {
     }
 }
 
+/// The longest line an application may send.
+///
+/// A frame is a method name and a few short fields; the largest is a batch of
+/// metrics. This is generous for all of them and small enough that a client
+/// cannot make the agent hold much.
+const MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// Lines from a connection, none longer than [`MAX_LINE_BYTES`].
+///
+/// Used instead of tokio's `lines()`, which buffers until a newline however
+/// long that takes, so any client able to open the socket, observers included,
+/// could exhaust the device's memory and take down the process that updates
+/// it. A line over the limit is an error that ends the connection, since a
+/// stream that has lost its framing cannot recover.
+struct Lines<R> {
+    reader: BufReader<R>,
+    /// The line so far. Kept here rather than in `next_line` so that a call
+    /// dropped part-way through, as `select!` does, loses nothing.
+    partial: Vec<u8>,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> Lines<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader: BufReader::new(reader),
+            partial: Vec::new(),
+        }
+    }
+
+    /// The next line without its `\n` or `\r\n`, or `None` at the end.
+    ///
+    /// Errors on a line over [`MAX_LINE_BYTES`]; invalid UTF-8 is replaced, not
+    /// refused.
+    async fn next_line(&mut self) -> Result<Option<String>, Error> {
+        loop {
+            let available = self.reader.fill_buf().await?;
+
+            if available.is_empty() {
+                if self.partial.is_empty() {
+                    return Ok(None);
+                }
+
+                // A last line with no newline after it, as `lines()` gives.
+                return Ok(Some(self.take()));
+            }
+
+            let newline = available.iter().position(|byte| *byte == b'\n');
+            let taken = newline.unwrap_or(available.len());
+
+            self.partial.extend_from_slice(&available[..taken]);
+            self.reader.consume(taken + usize::from(newline.is_some()));
+
+            if self.partial.len() > MAX_LINE_BYTES {
+                return Err(Error::Ipc(format!(
+                    "client sent a line longer than {MAX_LINE_BYTES} bytes"
+                )));
+            }
+
+            if newline.is_some() {
+                return Ok(Some(self.take()));
+            }
+        }
+    }
+
+    fn take(&mut self) -> String {
+        let mut line = std::mem::take(&mut self.partial);
+
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+
+        String::from_utf8_lossy(&line).into_owned()
+    }
+}
+
 fn error(code: &str, message: &str) -> Response {
     Response::Err {
         error: ErrorBody {
@@ -503,11 +604,231 @@ async fn write_line(
     Ok(())
 }
 
+/// A directory only the agent can enter, to bind the socket in.
+///
+/// Beside the real socket, so the rename out of it cannot cross a filesystem.
+/// Removed when dropped, with whatever is still in it.
+struct Staging {
+    directory: PathBuf,
+    socket: PathBuf,
+}
+
+impl Staging {
+    fn create(path: &Path) -> Result<Self, Error> {
+        use std::os::unix::fs::DirBuilderExt;
+
+        // A short name of its own, not one built on the socket's: a socket
+        // path has about a hundred bytes to fit in.
+        let directory = path
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join(format!(".bind-{}", std::process::id()));
+
+        // Left by an agent killed part-way through, whose pid this one has.
+        let _ = std::fs::remove_dir_all(&directory);
+
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .map_err(|e| Error::Ipc(format!("creating {}: {e}", directory.display())))?;
+
+        Ok(Self {
+            socket: directory.join("s"),
+            directory,
+        })
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+/// The gid for `ipc.group`: a group name, or a number.
+fn gid_of(group: &str) -> Result<u32, Error> {
+    // u32::MAX is (gid_t)-1, which chown takes as "leave the group alone".
+    if let Some(gid) = group.parse::<u32>().ok().filter(|gid| *gid != u32::MAX) {
+        return Ok(gid);
+    }
+
+    let unknown = || Error::Ipc(format!("ipc.group {group:?} is not a group on this system"));
+
+    let name = std::ffi::CString::new(group).map_err(|_| unknown())?;
+    let mut buffer = vec![0u8; 1024];
+
+    loop {
+        // SAFETY: `entry` is plain data for getgrnam_r to fill in, `name` is
+        // NUL-terminated, and `buffer` is as long as it is said to be. On
+        // success `found` is either null or points at `entry`, and only the
+        // gid -- an integer, not one of its pointers -- is read from it.
+        let (status, gid) = unsafe {
+            let mut entry: libc::group = std::mem::zeroed();
+            let mut found: *mut libc::group = std::ptr::null_mut();
+
+            let status = libc::getgrnam_r(
+                name.as_ptr(),
+                &mut entry,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut found,
+            );
+
+            (status, (!found.is_null()).then_some(entry.gr_gid))
+        };
+
+        match (status, gid) {
+            (0, Some(gid)) => return Ok(gid),
+            // A group with more members than the buffer holds.
+            (libc::ERANGE, _) if buffer.len() < 1024 * 1024 => {
+                buffer.resize(buffer.len() * 4, 0);
+            }
+            (0, None) => return Err(unknown()),
+            // The lookup failed; the group may well exist.
+            (status, _) => {
+                return Err(Error::Ipc(format!(
+                    "looking up ipc.group {group:?}: {}",
+                    std::io::Error::from_raw_os_error(status)
+                )))
+            }
+        }
+    }
+}
+
 fn set_mode(path: &Path, mode: u32) -> Result<(), Error> {
     use std::os::unix::fs::PermissionsExt;
 
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
         .map_err(|e| Error::Ipc(format!("chmod {}: {e}", path.display())))
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lines_come_out_one_at_a_time() {
+        let mut lines = Lines::new(&b"one\ntwo\r\n\nlast"[..]);
+
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("one"));
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("two"));
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some(""));
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("last"));
+        assert_eq!(lines.next_line().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_line_with_no_end_is_refused() {
+        use tokio::io::AsyncReadExt;
+
+        let endless = tokio::io::repeat(b'x').take(64 * 1024 * 1024);
+        let mut lines = Lines::new(endless);
+
+        let error = lines.next_line().await.expect_err("should give up");
+
+        assert!(error.to_string().contains("longer than"), "{error}");
+        assert!(lines.partial.len() <= MAX_LINE_BYTES + 16 * 1024);
+    }
+
+    #[tokio::test]
+    async fn a_line_at_the_limit_is_fine() {
+        let mut input = vec![b'x'; MAX_LINE_BYTES];
+        input.push(b'\n');
+
+        let mut lines = Lines::new(&input[..]);
+
+        assert_eq!(
+            lines.next_line().await.unwrap().unwrap().len(),
+            MAX_LINE_BYTES
+        );
+    }
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+
+    use super::*;
+
+    fn shared() -> Arc<Mutex<Shared>> {
+        Arc::new(Mutex::new(Shared::default()))
+    }
+
+    /// The test process's own group is the one group it is certain to be
+    /// allowed to give a file to.
+    #[tokio::test]
+    async fn the_socket_gets_its_mode_and_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+
+        // SAFETY: getegid has no preconditions and cannot fail.
+        let gid = unsafe { libc::getegid() };
+
+        let _bound = Ipc::bind(&path, 0o660, Some(&gid.to_string()), shared())
+            .await
+            .unwrap();
+
+        let metadata = std::fs::metadata(&path).unwrap();
+
+        assert!(metadata.file_type().is_socket());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o660);
+        assert_eq!(metadata.gid(), gid);
+
+        // Nothing but the socket: the directory it was bound in is gone.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// Starting anyway would leave the socket with the agent's own group,
+    /// which is the outcome the setting exists to prevent.
+    #[tokio::test]
+    async fn an_unknown_group_stops_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+
+        let error = match Ipc::bind(&path, 0o660, Some("no-such-group-here"), shared()).await {
+            Ok(_) => panic!("bound with a group that does not exist"),
+            Err(e) => e,
+        };
+
+        assert!(error.to_string().contains("no-such-group-here"), "{error}");
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_stale_socket_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert!(path.exists());
+
+        let _bound = Ipc::bind(&path, 0o600, None, shared()).await.unwrap();
+
+        assert!(UnixStream::connect(&path).await.is_ok());
+    }
+
+    #[test]
+    fn a_group_is_found_by_name() {
+        // Group 0 is `root` on Linux and `wheel` on macOS and the BSDs.
+        let zero = std::fs::read_to_string("/etc/group")
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .find_map(|line| {
+                let mut fields = line.split(':');
+                let name = fields.next()?;
+                let gid = fields.nth(1)?;
+
+                (gid == "0").then(|| name.to_string())
+            })
+            .expect("/etc/group should name group 0");
+
+        assert_eq!(gid_of(&zero).unwrap(), 0);
+        assert_eq!(gid_of("1234").unwrap(), 1234);
+        // Which chown would take as "leave the group alone", not as a group.
+        assert!(gid_of(&u32::MAX.to_string()).is_err());
+        assert!(gid_of("no-such-group-here").is_err());
+    }
 }
 
 #[cfg(test)]
@@ -518,7 +839,7 @@ mod connection_tests {
         let path = dir.join("agent.sock");
         let shared = Arc::new(Mutex::new(Shared::default()));
 
-        let (ipc, commands) = Ipc::bind(&path, 0o600, shared).await.unwrap();
+        let (ipc, commands) = Ipc::bind(&path, 0o600, None, shared).await.unwrap();
 
         // Kept for the life of the test: the accept loop owns the listener,
         // and these own the channels it answers on.
