@@ -395,7 +395,7 @@ impl Ipc {
 
         let result = match welcomed {
             Err(e) => Err(e),
-            Ok(()) if visiting => self.visit(&mut lines, &mut write_half).await,
+            Ok(()) if visiting => self.visit(&mut lines, &mut write_half).await.map(|()| None),
             Ok(()) => {
                 self.pump(&mut lines, &mut write_half, controller_rx, subscriptions)
                     .await
@@ -408,18 +408,34 @@ impl Ipc {
             *self.controller.lock().await = None;
         }
 
+        // A client may stop sending once it has asked, as `printf ... | socat`
+        // does, and still be reading. Its answer is waited for only now, once
+        // it has given up the controller slot and the agent's questions, which
+        // it will not answer: the agent may be asking it one before it gets
+        // to the command, and a restarted controller may want the slot.
+        let result = match result {
+            Ok(Some(answer)) => {
+                let response = answer.await;
+                let _ = write_line(&mut write_half, &response).await;
+                Ok(())
+            }
+            other => other.map(|_| ()),
+        };
+
         log::info!("ipc: {name} disconnected");
 
         result
     }
 
+    /// Carry a session's requests, events and questions until the client
+    /// stops sending, and give back any answer still waiting on the agent.
     async fn pump(
         &self,
         lines: &mut Lines<tokio::net::unix::OwnedReadHalf>,
         write_half: &mut tokio::net::unix::OwnedWriteHalf,
         mut controller_rx: Option<mpsc::Receiver<Pending>>,
         subscriptions: Vec<String>,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<Waiting>, Error> {
         let mut events = self.events.subscribe();
         let mut subscriptions = subscriptions;
 
@@ -454,15 +470,10 @@ impl Ipc {
 
             tokio::select! {
                 line = lines.next_line() => {
+                    // Any answer still waiting is given back to be written
+                    // once the connection has let go of all else; see `serve`.
                     let Some(line) = line? else {
-                        // A client may stop sending once it has asked, as
-                        // `printf ... | socat` does, and still be reading.
-                        if let Some(answer) = waiting.take() {
-                            let response = answer.await;
-                            let _ = write_line(write_half, &response).await;
-                        }
-
-                        return Ok(());
+                        return Ok(waiting.take());
                     };
 
                     if line.trim().is_empty() {
@@ -520,7 +531,7 @@ impl Ipc {
                 }
 
                 pending = controller_next => {
-                    let Some((method, reply_to)) = pending else { return Ok(()) };
+                    let Some((method, reply_to)) = pending else { return Ok(None) };
 
                     next_id += 1;
                     let id = format!("a{next_id}");
@@ -543,7 +554,7 @@ impl Ipc {
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             log::warn!("ipc: subscriber missed {n} events");
                         }
-                        Err(_) => return Ok(()),
+                        Err(_) => return Ok(None),
                     }
                 }
             }
@@ -1368,6 +1379,61 @@ mod connection_tests {
                 "{answer}"
             );
         }
+    }
+
+    /// A controller that stops sending with a `reboot` waiting gives up the
+    /// controller slot and the agent's questions at once, rather than once the
+    /// agent gets to the reboot, and is still answered.
+    #[tokio::test]
+    async fn a_controller_that_stops_sending_lets_go_before_its_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+        let shared = Arc::new(Mutex::new(Shared::default()));
+
+        let (ipc, mut commands) = Ipc::bind(&path, 0o600, None, shared).await.unwrap();
+
+        let (mut controller, _) = connected(&path, CONTROLLER).await.expect("the controller");
+        controller
+            .write_all(b"{\"type\":\"request\",\"id\":\"1\",\"method\":\"reboot\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        controller.shutdown().await.unwrap();
+
+        let Some(Command::Reboot { reply, .. }) = commands.recv().await else {
+            panic!("expected the reboot");
+        };
+
+        // Before answering, the agent asks the controller something, as it does
+        // when an update arrives. Nobody is there to answer, so it hears so
+        // now rather than at its deadline.
+        let asked = tokio::time::timeout(VISIT_LIMIT, ipc.ask(Method::Identify, 30))
+            .await
+            .expect("the question waited on a controller that had gone");
+        assert!(asked.is_none(), "{asked:?}");
+
+        // The question is let go a moment before the slot is.
+        tokio::time::timeout(VISIT_LIMIT, async {
+            while ipc.has_controller().await {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the slot was kept while the reboot waited");
+
+        let (_, welcome) = connected(&path, CONTROLLER)
+            .await
+            .expect("a restarted controller");
+        assert!(welcome.contains("welcome"), "{welcome}");
+
+        let _ = reply.send(Ok(()));
+
+        let answer = read_line(&mut controller)
+            .await
+            .expect("the reboot's answer");
+        assert!(
+            answer.contains("\"id\":\"1\"") && !answer.contains("error"),
+            "{answer}"
+        );
     }
 
     /// One `mark_valid` or `reboot` per connection waits on the agent at a
