@@ -42,10 +42,42 @@ pub struct Shared {
 #[derive(Debug)]
 pub enum Command {
     MarkValid(oneshot::Sender<Result<(), String>>),
-    Reboot { reason: Option<String> },
+    /// Answered before the reboot starts, or with a refusal if the agent will
+    /// not reboot now.
+    Reboot {
+        reason: Option<String>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
 }
 
 type Pending = (Method, oneshot::Sender<Response>);
+
+/// The response to a request still waiting on the agent.
+type Waiting = std::pin::Pin<Box<dyn std::future::Future<Output = Frame> + Send>>;
+
+/// A command given to the agent, and the wait for its answer.
+struct Handed {
+    /// `None` if the agent was not there to take it.
+    answer: Option<oneshot::Receiver<Result<(), String>>>,
+    /// The error code for the agent's refusal.
+    refused: &'static str,
+}
+
+impl Handed {
+    async fn response(self) -> Response {
+        let Some(answer) = self.answer else {
+            return error("agent_stopping", "the agent is shutting down");
+        };
+
+        match answer.await {
+            Ok(Ok(())) => Response::Ok {
+                result: ResponseBody::Empty {},
+            },
+            Ok(Err(message)) => error(self.refused, &message),
+            Err(_) => error("agent_stopping", "the agent is shutting down"),
+        }
+    }
+}
 
 /// How many applications may be connected at once.
 ///
@@ -363,7 +395,7 @@ impl Ipc {
 
         let result = match welcomed {
             Err(e) => Err(e),
-            Ok(()) if visiting => self.visit(&mut lines, &mut write_half).await,
+            Ok(()) if visiting => self.visit(&mut lines, &mut write_half).await.map(|()| None),
             Ok(()) => {
                 self.pump(&mut lines, &mut write_half, controller_rx, subscriptions)
                     .await
@@ -376,24 +408,48 @@ impl Ipc {
             *self.controller.lock().await = None;
         }
 
+        // A client may stop sending once it has asked, as `printf ... | socat`
+        // does, and still be reading. Its answer is waited for only now, once
+        // it has given up the controller slot and the agent's questions, which
+        // it will not answer: the agent may be asking it one before it gets
+        // to the command, and a restarted controller may want the slot.
+        let result = match result {
+            Ok(Some(answer)) => {
+                let response = answer.await;
+                let _ = write_line(&mut write_half, &response).await;
+                Ok(())
+            }
+            other => other.map(|_| ()),
+        };
+
         log::info!("ipc: {name} disconnected");
 
         result
     }
 
+    /// Carry a session's requests, events and questions until the client
+    /// stops sending, and give back any answer still waiting on the agent.
     async fn pump(
         &self,
         lines: &mut Lines<tokio::net::unix::OwnedReadHalf>,
         write_half: &mut tokio::net::unix::OwnedWriteHalf,
         mut controller_rx: Option<mpsc::Receiver<Pending>>,
         subscriptions: Vec<String>,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<Waiting>, Error> {
         let mut events = self.events.subscribe();
         let mut subscriptions = subscriptions;
 
         // Questions the agent has asked this connection and is waiting on.
         let mut outstanding: HashMap<String, oneshot::Sender<Response>> = HashMap::new();
         let mut next_id: u64 = 0;
+
+        // A `mark_valid` or `reboot` from this connection, with the agent and
+        // waiting on its answer. Answered from the loop when the agent gets to
+        // it rather than awaited inline, because the agent may be waiting on
+        // this connection at the same moment, to put a question to the
+        // controller, and then neither would move until the question timed
+        // out.
+        let mut waiting: Option<Waiting> = None;
 
         loop {
             // `controller_rx` is None for an observer. A never-completing branch
@@ -405,19 +461,53 @@ impl Ipc {
                 }
             };
 
+            let answered = async {
+                match waiting.as_mut() {
+                    Some(answer) => answer.await,
+                    None => std::future::pending().await,
+                }
+            };
+
             tokio::select! {
                 line = lines.next_line() => {
-                    let Some(line) = line? else { return Ok(()) };
+                    // Any answer still waiting is given back to be written
+                    // once the connection has let go of all else; see `serve`.
+                    let Some(line) = line? else {
+                        return Ok(waiting.take());
+                    };
 
                     if line.trim().is_empty() {
                         continue;
                     }
 
                     match serde_json::from_str::<Frame>(&line) {
-                        Ok(Frame::Request { id, method }) => {
-                            let response = self.handle_method(method, &mut subscriptions).await;
-                            write_line(write_half, &Frame::Response { id, result: response }).await?;
-                        }
+                        Ok(Frame::Request { id, method }) => match method {
+                            // One at a time, so a client cannot pile them up.
+                            Method::MarkValid | Method::Reboot { .. } if waiting.is_some() => {
+                                let result = error(
+                                    "agent_busy",
+                                    "this connection's last mark_valid or reboot is still \
+                                     waiting on the agent; ask again once it is answered",
+                                );
+
+                                write_line(write_half, &Frame::Response { id, result }).await?;
+                            }
+
+                            // Given to the agent now, so it is carried out however
+                            // this connection ends, even before the answer.
+                            method => match self.hand_over(method).await {
+                                Ok(handed) => {
+                                    waiting = Some(Box::pin(async move {
+                                        Frame::Response { id, result: handed.response().await }
+                                    }));
+                                }
+
+                                Err(method) => {
+                                    let response = self.handle_method(*method, &mut subscriptions).await;
+                                    write_line(write_half, &Frame::Response { id, result: response }).await?;
+                                }
+                            },
+                        },
 
                         Ok(Frame::Response { id, result }) => {
                             match outstanding.remove(&id) {
@@ -435,8 +525,13 @@ impl Ipc {
                     }
                 }
 
+                response = answered => {
+                    waiting = None;
+                    write_line(write_half, &response).await?;
+                }
+
                 pending = controller_next => {
-                    let Some((method, reply_to)) = pending else { return Ok(()) };
+                    let Some((method, reply_to)) = pending else { return Ok(None) };
 
                     next_id += 1;
                     let id = format!("a{next_id}");
@@ -459,7 +554,7 @@ impl Ipc {
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             log::warn!("ipc: subscriber missed {n} events");
                         }
-                        Err(_) => return Ok(()),
+                        Err(_) => return Ok(None),
                     }
                 }
             }
@@ -502,34 +597,22 @@ impl Ipc {
 
         let result = match method {
             Method::Status => self.handle_method(method, &mut Vec::new()).await,
-            // The agent carries these out from its session with NervesHub,
-            // and between sessions they wait for the next one. A visit may not
-            // hold its place that long, so it is refused while the agent is
-            // between sessions, and otherwise stops waiting after its time,
-            // though a command already queued still runs.
+            // The agent takes these whether or not it has a session, but it
+            // can be busy, and a visit may not hold its place while it is. The
+            // visit stops waiting after its time, though a command already
+            // queued still runs.
             Method::MarkValid | Method::Reboot { .. } => {
-                let connection = self.shared.lock().await.connection;
-
-                if matches!(connection, None | Some(ConnectionState::Disconnected)) {
-                    error(
-                        "not_connected",
-                        "the agent carries out mark_valid and reboot while connected \
-                         to NervesHub, and is not connected",
-                    )
-                } else {
-                    tokio::time::timeout(VISIT_LIMIT, self.handle_method(method, &mut Vec::new()))
-                        .await
-                        .unwrap_or_else(|_| {
-                            error(
-                                "not_connected",
-                                &format!(
-                                    "the agent did not get to this within {VISIT_LIMIT:?}; it \
-                                     carries out mark_valid and reboot while connected to \
-                                     NervesHub, and may still carry it out then"
-                                ),
-                            )
-                        })
-                }
+                tokio::time::timeout(VISIT_LIMIT, self.handle_method(method, &mut Vec::new()))
+                    .await
+                    .unwrap_or_else(|_| {
+                        error(
+                            "agent_busy",
+                            &format!(
+                                "the agent did not get to this within {VISIT_LIMIT:?}, and may \
+                                 still carry it out"
+                            ),
+                        )
+                    })
             }
             _ => error(
                 "too_many_observers",
@@ -552,6 +635,29 @@ impl Ipc {
                 "visit did not take its answer within {VISIT_LIMIT:?}"
             ))
         })?
+    }
+
+    /// Give a `mark_valid` or `reboot` to the agent and return the wait for its
+    /// answer; any other method is given back.
+    ///
+    /// The command is with the agent once this returns, so a wait that is
+    /// dropped, as when the connection closes, loses only the answer.
+    async fn hand_over(&self, method: Method) -> Result<Handed, Box<Method>> {
+        let (reply, answer) = oneshot::channel();
+
+        let (command, refused) = match method {
+            Method::MarkValid => (Command::MarkValid(reply), "mark_valid_failed"),
+            Method::Reboot { reason } => (Command::Reboot { reason, reply }, "reboot_refused"),
+            // Boxed, because a `Method` is large.
+            other => return Err(Box::new(other)),
+        };
+
+        let taken = self.commands.send(command).await.is_ok();
+
+        Ok(Handed {
+            answer: taken.then_some(answer),
+            refused,
+        })
     }
 
     async fn handle_method(&self, method: Method, subscriptions: &mut Vec<String>) -> Response {
@@ -578,29 +684,10 @@ impl Ipc {
                 }
             }
 
-            Method::MarkValid => {
-                let (tx, rx) = oneshot::channel();
-
-                if self.commands.send(Command::MarkValid(tx)).await.is_err() {
-                    return error("agent_stopping", "the agent is shutting down");
-                }
-
-                match rx.await {
-                    Ok(Ok(())) => Response::Ok {
-                        result: ResponseBody::Empty {},
-                    },
-                    Ok(Err(message)) => error("mark_valid_failed", &message),
-                    Err(_) => error("agent_stopping", "the agent is shutting down"),
-                }
-            }
-
-            Method::Reboot { reason } => {
-                let _ = self.commands.send(Command::Reboot { reason }).await;
-
-                Response::Ok {
-                    result: ResponseBody::Empty {},
-                }
-            }
+            Method::MarkValid | Method::Reboot { .. } => match self.hand_over(method).await {
+                Ok(handed) => handed.response().await,
+                Err(_) => unreachable!("both are handed over"),
+            },
 
             // Accepted and dropped. Reporting them needs the health extension,
             // which is not written; answering `unsupported` would make an
@@ -957,14 +1044,10 @@ mod bind_tests {
 mod connection_tests {
     use super::*;
 
+    /// Bound, with nothing taking the agent's commands.
     async fn bound(dir: &Path) -> PathBuf {
-        bound_with(dir, Shared::default()).await
-    }
-
-    /// Bound with `shared` as the agent's state. Nothing takes its commands.
-    async fn bound_with(dir: &Path, shared: Shared) -> PathBuf {
         let path = dir.join("agent.sock");
-        let shared = Arc::new(Mutex::new(shared));
+        let shared = Arc::new(Mutex::new(Shared::default()));
 
         let (ipc, commands) = Ipc::bind(&path, 0o600, None, shared).await.unwrap();
 
@@ -1143,17 +1226,6 @@ mod connection_tests {
             "the visit stayed open"
         );
 
-        // The agent carries out `mark_valid` from its session with NervesHub,
-        // which it does not have here, and a visit is not kept waiting for one.
-        let (mut marking, _) = connected(&path, CALLING).await.expect("a visit");
-        let asked = tokio::time::Instant::now();
-        let refused = request(&mut marking, r#""method":"mark_valid""#).await;
-        assert!(refused.contains("not_connected"), "{refused}");
-        assert!(
-            asked.elapsed() < VISIT_LIMIT / 2,
-            "the visit was kept waiting"
-        );
-
         // And one that asks nothing gives its place up when its time is out.
         assert!(
             closed(silent, VISIT_LIMIT * 2).await,
@@ -1161,26 +1233,231 @@ mod connection_tests {
         );
     }
 
-    /// Connected, but with nothing taking the agent's commands, as when its
-    /// session has just ended, a visit's `mark_valid` is given up on rather
-    /// than holding the place until the next session.
+    /// The agent answers `mark_valid` with or without a session, so a visit's
+    /// request is passed on even with no connection at all.
+    #[tokio::test]
+    async fn a_visit_can_mark_a_boot_valid_without_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+        let shared = Arc::new(Mutex::new(Shared::default()));
+
+        let (ipc, mut commands) = Ipc::bind(&path, 0o600, None, shared).await.unwrap();
+        std::mem::forget(ipc);
+
+        // The agent's side, answering as it does between sessions.
+        tokio::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                match command {
+                    Command::MarkValid(reply) => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    Command::Reboot { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                }
+            }
+        });
+
+        let _held = fill_observers(&path).await;
+
+        let (mut visit, _) = connected(&path, CALLING).await.expect("a visit");
+        let answer = request(&mut visit, r#""method":"mark_valid""#).await;
+        assert!(
+            answer.contains("result") && !answer.contains("error"),
+            "{answer}"
+        );
+    }
+
+    /// With nothing taking the agent's commands, as when it is busy, a
+    /// visit's `mark_valid` is given up on rather than holding the place.
     #[tokio::test]
     async fn a_visit_is_not_kept_waiting_on_the_agent() {
         let dir = tempfile::tempdir().unwrap();
-        let shared = Shared {
-            connection: Some(ConnectionState::Connected),
-            ..Shared::default()
-        };
-        let path = bound_with(dir.path(), shared).await;
+        let path = bound(dir.path()).await;
 
         let _held = fill_observers(&path).await;
 
         let (mut visit, _) = connected(&path, CALLING).await.expect("a visit");
         let refused = request(&mut visit, r#""method":"mark_valid""#).await;
-        assert!(refused.contains("not_connected"), "{refused}");
+        assert!(refused.contains("agent_busy"), "{refused}");
         assert!(
             closed(&mut visit, VISIT_LIMIT / 2).await,
             "the visit stayed open"
+        );
+    }
+
+    /// The agent may be waiting on the controller, to put a question to it,
+    /// while the controller waits on the agent for a `reboot`. The question
+    /// still reaches the controller, and the reboot is answered after it.
+    #[tokio::test]
+    async fn a_controller_waiting_on_the_agent_still_hears_its_questions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+        let shared = Arc::new(Mutex::new(Shared::default()));
+
+        let (ipc, mut commands) = Ipc::bind(&path, 0o600, None, shared).await.unwrap();
+
+        let (mut controller, _) = connected(&path, CONTROLLER).await.expect("the controller");
+        controller
+            .write_all(b"{\"type\":\"request\",\"id\":\"1\",\"method\":\"reboot\",\"params\":{}}\n")
+            .await
+            .unwrap();
+
+        // The agent takes the reboot and, before answering it, asks the
+        // controller something, as it does when an update arrives.
+        let agent = tokio::spawn(async move {
+            let Some(Command::Reboot { reply, .. }) = commands.recv().await else {
+                panic!("expected the reboot");
+            };
+
+            let answer = ipc.ask(Method::Identify, 2).await;
+            let _ = reply.send(Ok(()));
+
+            answer
+        });
+
+        let question = read_line(&mut controller)
+            .await
+            .expect("the agent's question");
+        assert!(question.contains("identify"), "{question}");
+
+        let id = serde_json::from_str::<serde_json::Value>(&question).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let answer = format!("{{\"type\":\"response\",\"id\":\"{id}\",\"result\":{{}}}}\n");
+        controller.write_all(answer.as_bytes()).await.unwrap();
+
+        let rebooting = read_line(&mut controller)
+            .await
+            .expect("the reboot's answer");
+        assert!(
+            rebooting.contains("\"id\":\"1\"") && !rebooting.contains("error"),
+            "{rebooting}"
+        );
+
+        assert!(agent.await.unwrap().is_some(), "the question timed out");
+    }
+
+    /// A client that stops sending after its request, as `printf ... | socat`
+    /// does, still has its `reboot` carried out and answered.
+    #[tokio::test]
+    async fn a_client_that_has_stopped_sending_is_still_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+        let shared = Arc::new(Mutex::new(Shared::default()));
+
+        let (ipc, mut commands) = Ipc::bind(&path, 0o600, None, shared).await.unwrap();
+        std::mem::forget(ipc);
+
+        // Several times, since whether the pump sees the end of input or the
+        // agent's answer first is up to the scheduler.
+        for _ in 0..20 {
+            let mut stream = UnixStream::connect(&path).await.unwrap();
+            let request = r#"{"type":"request","id":"1","method":"reboot","params":{}}"#;
+            stream
+                .write_all(format!("{WATCHING}\n{request}\n").as_bytes())
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+
+            let command = tokio::time::timeout(VISIT_LIMIT, commands.recv())
+                .await
+                .expect("the reboot never reached the agent")
+                .unwrap();
+            let Command::Reboot { reply, .. } = command else {
+                panic!("expected the reboot");
+            };
+            let _ = reply.send(Ok(()));
+
+            let welcome = read_line(&mut stream).await.expect("a welcome");
+            assert!(welcome.contains("welcome"), "{welcome}");
+
+            let answer = read_line(&mut stream).await.expect("the reboot's answer");
+            assert!(
+                answer.contains("\"id\":\"1\"") && !answer.contains("error"),
+                "{answer}"
+            );
+        }
+    }
+
+    /// A controller that stops sending with a `reboot` waiting gives up the
+    /// controller slot and the agent's questions at once, rather than once the
+    /// agent gets to the reboot, and is still answered.
+    #[tokio::test]
+    async fn a_controller_that_stops_sending_lets_go_before_its_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+        let shared = Arc::new(Mutex::new(Shared::default()));
+
+        let (ipc, mut commands) = Ipc::bind(&path, 0o600, None, shared).await.unwrap();
+
+        let (mut controller, _) = connected(&path, CONTROLLER).await.expect("the controller");
+        controller
+            .write_all(b"{\"type\":\"request\",\"id\":\"1\",\"method\":\"reboot\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        controller.shutdown().await.unwrap();
+
+        let Some(Command::Reboot { reply, .. }) = commands.recv().await else {
+            panic!("expected the reboot");
+        };
+
+        // Before answering, the agent asks the controller something, as it does
+        // when an update arrives. Nobody is there to answer, so it hears so
+        // now rather than at its deadline.
+        let asked = tokio::time::timeout(VISIT_LIMIT, ipc.ask(Method::Identify, 30))
+            .await
+            .expect("the question waited on a controller that had gone");
+        assert!(asked.is_none(), "{asked:?}");
+
+        // The question is let go a moment before the slot is.
+        tokio::time::timeout(VISIT_LIMIT, async {
+            while ipc.has_controller().await {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the slot was kept while the reboot waited");
+
+        let (_, welcome) = connected(&path, CONTROLLER)
+            .await
+            .expect("a restarted controller");
+        assert!(welcome.contains("welcome"), "{welcome}");
+
+        let _ = reply.send(Ok(()));
+
+        let answer = read_line(&mut controller)
+            .await
+            .expect("the reboot's answer");
+        assert!(
+            answer.contains("\"id\":\"1\"") && !answer.contains("error"),
+            "{answer}"
+        );
+    }
+
+    /// One `mark_valid` or `reboot` per connection waits on the agent at a
+    /// time. A second is refused rather than piling up.
+    #[tokio::test]
+    async fn a_second_command_while_one_waits_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = bound(dir.path()).await;
+
+        let (mut stream, _) = connected(&path, WATCHING).await.expect("an observer");
+        stream
+            .write_all(
+                b"{\"type\":\"request\",\"id\":\"1\",\"method\":\"mark_valid\"}\n\
+                  {\"type\":\"request\",\"id\":\"2\",\"method\":\"reboot\",\"params\":{}}\n",
+            )
+            .await
+            .unwrap();
+
+        // Nothing takes the agent's commands here, so the first is never
+        // answered and the second is refused.
+        let refused = read_line(&mut stream).await.expect("an answer");
+        assert!(
+            refused.contains("\"id\":\"2\"") && refused.contains("agent_busy"),
+            "{refused}"
         );
     }
 

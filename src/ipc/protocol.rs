@@ -162,8 +162,8 @@ pub enum ResponseBody {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ErrorBody {
-    /// Stable, matchable. e.g. `not_connected`, `unknown_method`,
-    /// `controller_taken`, `unsupported`.
+    /// Stable, matchable. e.g. `unknown_method`, `controller_taken`,
+    /// `reboot_refused`.
     pub code: String,
     pub message: String,
 }
