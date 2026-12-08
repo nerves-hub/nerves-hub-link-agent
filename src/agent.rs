@@ -9,7 +9,7 @@ use crate::error::Error;
 use crate::extensions::{
     geo::Geo, health::Health, logging, network_identity::NetworkIdentity, Incoming,
 };
-use crate::ipc::policy::{decide_reboot, decide_update};
+use crate::ipc::policy::{decide_reboot, decide_update, Decided};
 use crate::ipc::protocol::{
     ConnectionState, Event, Method, RebootDecision, Response, ResponseBody, UpdateDecision,
     UpdateStatus,
@@ -197,6 +197,13 @@ pub struct Agent {
     shell: Option<ShellSession>,
     /// The install in flight, if there is one.
     install: Option<InstallSession>,
+    /// The question the controller is deciding, if there is one.
+    ///
+    /// Outlives a session, like an install: the answer is about the device,
+    /// not the socket, and is acted on in whichever session is up when it
+    /// comes. One at a time, and never alongside an install: an update is
+    /// asked about before its install starts, and a reboot after it ends.
+    question: Option<Question>,
     /// What the device was running when the tool was last available.
     ///
     /// An install owns the tool, so `current_firmware` cannot be asked during
@@ -252,6 +259,33 @@ struct InstallSession {
     progress: mpsc::UnboundedReceiver<(Stage, u8)>,
     #[allow(clippy::type_complexity)]
     task: tokio::task::JoinHandle<(Tool, Result<crate::update_tool::Installed, Error>)>,
+}
+
+/// A question put to the controller, waiting for its answer in a task.
+///
+/// The controller has `ask_timeout_secs` to answer, 30 by default, and an
+/// application showing a prompt to a person may take all of it. Awaited inside
+/// a `select!` arm, that wait stopped the whole session loop: no heartbeats
+/// went out and no frames were read, so NervesHub could drop the socket, and
+/// the loop's own check for a silent server ended the session at the next tick
+/// with the server's replies still unread. Asked from a task, the loop carries
+/// on and acts on the answer when it comes, which is how an install already
+/// runs.
+struct Question {
+    about: Subject,
+    /// `None` when the controller left or did not answer in time, as
+    /// [`Ipc::ask`] has it.
+    answer: tokio::task::JoinHandle<Option<Response>>,
+}
+
+/// What a [`Question`] is about, and what its answer is acted on with.
+enum Subject {
+    /// `update_available`. Boxed: an update is far larger than the other
+    /// variant, and the payload is what gets installed if the answer is yes.
+    Update(Box<UpdatePayload>),
+    /// `reboot_request`, for the update that just installed. That update is
+    /// already in `awaiting_reboot`, so there is nothing more to carry.
+    Reboot,
 }
 
 impl Agent {
@@ -336,6 +370,7 @@ impl Agent {
             pending_logs: logging::Pending::new(pending_lines),
             shell: None,
             install: None,
+            question: None,
             firmware,
             join_params,
             tool_name,
@@ -397,6 +432,10 @@ impl Agent {
     /// while it connects, not only in a session. A device with no network
     /// would otherwise leave `agent-ctl reboot` and `mark-valid` waiting for a
     /// session that may never come.
+    ///
+    /// For the same reason a reboot the controller decides on meanwhile is
+    /// carried out. Only a reboot: whatever an update's answer leads to -- a
+    /// report, a download -- needs a session, and waits for the next one.
     async fn answering_until<T>(
         &mut self,
         until: impl std::future::Future<Output = T>,
@@ -404,9 +443,24 @@ impl Agent {
         tokio::pin!(until);
 
         loop {
+            let reboot_asked = matches!(
+                self.question,
+                Some(Question {
+                    about: Subject::Reboot,
+                    ..
+                })
+            );
+
             tokio::select! {
                 done = &mut until => return Some(done),
                 command = self.commands.recv() => self.answer(command?, None).await,
+
+                answer = next_answer(&mut self.question), if reboot_asked => {
+                    if self.question.take().is_some() {
+                        self.settle_reboot(None, true, answer.and_then(reboot_decision))
+                            .await;
+                    }
+                }
             }
         }
     }
@@ -474,13 +528,18 @@ impl Agent {
             .as_ref()
             .and_then(|install| install.firmware.uuid.clone());
 
-        // The update the device is still working on: the one installing, or
-        // the one installed and waiting for a reboot. Without it NervesHub
-        // abandons whatever update it has open for the device, and in the
-        // second case that is an update that worked.
+        // The update the device is still working on: the one installing, the
+        // one the controller is still deciding about, or the one installed and
+        // waiting for a reboot. Without it NervesHub abandons whatever update
+        // it has open for the device. In the second case that would leave the
+        // answer, when it comes, reporting on an update the server has already
+        // closed; in the third it is an update that worked.
         let current_update_id = match &self.install {
             Some(install) => install.update_id.clone(),
-            None => self.awaiting_reboot.clone(),
+            None => self
+                .update_in_question()
+                .and_then(|update| update.update_id.clone())
+                .or_else(|| self.awaiting_reboot.clone()),
         };
 
         transport
@@ -647,7 +706,15 @@ impl Agent {
 
                         Action::Identify => {
                             // Nothing to blink here, so it goes to whoever can.
-                            let _ = self.ipc.ask(Method::Identify, 5).await;
+                            // From a task, and nobody waits for the answer:
+                            // there is nothing to do with it, and five seconds
+                            // of a slow application is five seconds of no
+                            // heartbeats.
+                            let ipc = self.ipc.clone();
+
+                            tokio::spawn(async move {
+                                let _ = ipc.ask(Method::Identify, 5).await;
+                            });
                         }
 
                         Action::Reconnect => return Ok(()),
@@ -726,6 +793,18 @@ impl Agent {
                         }
                     },
                 },
+
+                // The controller's answer, or its silence once the deadline
+                // passed. Waited for here rather than in the arm that asked,
+                // so the heartbeat and everything else keep going while the
+                // application makes up its mind.
+                answer = next_answer(&mut self.question) => {
+                    // `next_answer` only completes with a question in place.
+                    if let Some(asked) = self.question.take() {
+                        self.on_answer(&mut link, &mut transport, asked.about, answer)
+                            .await?;
+                    }
+                }
 
                 line = recv_log(&mut self.logs) => {
                     // Buffered, never sent from here. NervesHub limits how
@@ -953,6 +1032,10 @@ impl Agent {
         Ok(())
     }
 
+    /// NervesHub offered an update. Ask the controller about it, or decide
+    /// now when there is nobody to ask.
+    ///
+    /// The caller has already turned it away if an install is running.
     async fn on_update(
         &mut self,
         link: &mut Link,
@@ -964,26 +1047,141 @@ impl Agent {
             return Ok(());
         };
 
+        match self.question.as_mut().map(|question| &mut question.about) {
+            None => {}
+
+            // The update before this one installed, and is waiting to hear
+            // whether it may reboot. Like an install, that is still the last
+            // update in progress: taking another now would write over the
+            // firmware the reboot is about.
+            Some(Subject::Reboot) => {
+                log::warn!(
+                    "update {} arrived while the reboot into the last one is being decided; \
+                     ignoring it",
+                    meta.uuid_or_unknown()
+                );
+                return Ok(());
+            }
+
+            // Offered again, usually by the join after a reconnect. The
+            // question already open is about this firmware, and asking a
+            // second time would put it to the application twice.
+            Some(Subject::Update(pending)) if same_firmware(pending, &update) => {
+                log::info!(
+                    "update {} offered again while the controller is deciding; waiting for that answer",
+                    meta.uuid_or_unknown()
+                );
+
+                // The newer offer is the one acted on: its URL is the likelier
+                // to still work, and its `update_id` is the attempt NervesHub
+                // has open now.
+                **pending = update;
+                return Ok(());
+            }
+
+            // Different firmware. NervesHub has moved on, and would ignore a
+            // report about the update it replaced, so that answer no longer
+            // decides anything.
+            Some(Subject::Update(pending)) => {
+                log::info!(
+                    "update {} replaces {}, which the controller had not answered; asking again",
+                    meta.uuid_or_unknown(),
+                    pending
+                        .firmware_meta
+                        .as_ref()
+                        .map_or("unknown", FirmwareMeta::uuid_or_unknown)
+                );
+
+                if let Some(replaced) = self.question.take() {
+                    replaced.answer.abort();
+                }
+            }
+        }
+
         let had_controller = self.ipc.has_controller().await;
 
-        let answer = if self.config.updates.policy == crate::config::UpdatePolicy::Ask {
-            self.ipc
-                .ask(
-                    Method::UpdateAvailable {
-                        firmware: meta.clone(),
-                        size: update.size,
-                        deployment_id: update.deployment_id,
-                        update_id: update.update_id.clone(),
-                    },
-                    self.config.updates.ask_timeout_secs,
-                )
-                .await
-                .and_then(update_decision)
-        } else {
-            None
-        };
+        if self.config.updates.policy == crate::config::UpdatePolicy::Ask && had_controller {
+            let method = Method::UpdateAvailable {
+                firmware: meta,
+                size: update.size,
+                deployment_id: update.deployment_id,
+                update_id: update.update_id.clone(),
+            };
 
-        let decided = decide_update(&self.config.updates, had_controller, answer);
+            self.ask(
+                Subject::Update(Box::new(update)),
+                method,
+                self.config.updates.ask_timeout_secs,
+            );
+
+            return Ok(());
+        }
+
+        // `policy = "apply"`, or nobody to ask.
+        let decided = decide_update(&self.config.updates, had_controller, None);
+
+        self.act_on_update(link, transport, update, decided).await
+    }
+
+    /// Put a question to the controller, from a task.
+    ///
+    /// The answer comes back through the session loop: see [`Question`].
+    fn ask(&mut self, about: Subject, method: Method, timeout_secs: u64) {
+        let ipc = self.ipc.clone();
+        let answer = tokio::spawn(async move { ipc.ask(method, timeout_secs).await });
+
+        self.question = Some(Question { about, answer });
+    }
+
+    /// The controller answered, or did not in time. Act on it.
+    async fn on_answer(
+        &mut self,
+        link: &mut Link,
+        transport: &mut Transport,
+        about: Subject,
+        answer: Option<Response>,
+    ) -> Result<(), Error> {
+        // Asked only with a controller connected, so no answer means it timed
+        // out or left mid-question. Both land on the timeout fallback, as
+        // they always have.
+        let had_controller = true;
+
+        match about {
+            Subject::Update(update) => {
+                let decided = decide_update(
+                    &self.config.updates,
+                    had_controller,
+                    answer.and_then(update_decision),
+                );
+
+                self.act_on_update(link, transport, *update, decided).await
+            }
+
+            Subject::Reboot => {
+                self.settle_reboot(
+                    Some((link, transport)),
+                    had_controller,
+                    answer.and_then(reboot_decision),
+                )
+                .await;
+
+                Ok(())
+            }
+        }
+    }
+
+    /// Install an update, or tell NervesHub why not, as decided.
+    async fn act_on_update(
+        &mut self,
+        link: &mut Link,
+        transport: &mut Transport,
+        update: UpdatePayload,
+        decided: Decided<UpdateDecision>,
+    ) -> Result<(), Error> {
+        // Checked before anything was decided, in `on_update`.
+        let Some(meta) = update.firmware_meta.clone() else {
+            return Ok(());
+        };
 
         log::info!(
             "update {} -> {:?} (decided by {:?})",
@@ -1144,8 +1342,8 @@ impl Agent {
                     // or a restart while the question is open says so too.
                     self.await_reboot(update_id.clone());
 
-                    self.settle_reboot(link, transport, &installed.firmware, update_id)
-                        .await?;
+                    self.on_reboot_required(link, transport, &installed.firmware, update_id)
+                        .await;
                 }
             }
 
@@ -1170,30 +1368,48 @@ impl Agent {
         Ok(())
     }
 
-    async fn settle_reboot(
+    /// An update installed and needs a reboot to run. Ask the controller
+    /// whether to, or settle it now when there is nobody to ask.
+    async fn on_reboot_required(
         &mut self,
         link: &mut Link,
         transport: &mut Transport,
         firmware: &FirmwareMeta,
         update_id: Option<String>,
-    ) -> Result<(), Error> {
+    ) {
         let had_controller = self.ipc.has_controller().await;
 
-        let answer = if self.config.reboot.policy == crate::config::RebootPolicy::Ask {
-            self.ipc
-                .ask(
-                    Method::RebootRequest {
-                        firmware: firmware.clone(),
-                        update_id,
-                    },
-                    self.config.reboot.ask_timeout_secs.unwrap_or(30),
-                )
-                .await
-                .and_then(reboot_decision)
-        } else {
-            None
-        };
+        if self.config.reboot.policy == crate::config::RebootPolicy::Ask && had_controller {
+            let method = Method::RebootRequest {
+                firmware: firmware.clone(),
+                update_id,
+            };
 
+            self.ask(
+                Subject::Reboot,
+                method,
+                self.config.reboot.ask_timeout_secs.unwrap_or(30),
+            );
+
+            return;
+        }
+
+        // `policy` of `immediate` or `never`, or nobody to ask.
+        self.settle_reboot(Some((link, transport)), had_controller, None)
+            .await;
+    }
+
+    /// Reboot into the installed update, or put it off, as `answer` and the
+    /// policy decide.
+    ///
+    /// `session` is where to say the device is rebooting, when there is one.
+    /// Without one the reboot still happens: see [`Agent::answering_until`].
+    async fn settle_reboot(
+        &mut self,
+        session: Option<(&mut Link, &mut Transport)>,
+        had_controller: bool,
+        answer: Option<RebootDecision>,
+    ) {
         // Deferral is not tracked across restarts yet, so the elapsed count
         // always starts at zero. That makes `max_defer_secs` a per-boot cap
         // rather than a total one — fine while nothing persists, wrong once
@@ -1206,7 +1422,10 @@ impl Agent {
                 // is made and the firmware is already in the slot; a socket
                 // that has gone away is not a reason to leave the device on the
                 // old one until someone power-cycles it.
-                let _ = transport.send(&link.rebooting()).await;
+                if let Some((link, transport)) = session {
+                    let _ = transport.send(&link.rebooting()).await;
+                }
+
                 self.reboot(&format!("{:?}", decided.source)).await;
             }
 
@@ -1227,8 +1446,6 @@ impl Agent {
                 });
             }
         }
-
-        Ok(())
     }
 
     /// Remember that the device is on `update_id` until it reboots.
@@ -1302,6 +1519,17 @@ impl Agent {
             }
             Ok(status) => log::error!("{command} exited with {status}"),
             Err(e) => log::error!("running {command}: {e}"),
+        }
+    }
+
+    /// The update the controller is deciding about, if it is deciding one.
+    fn update_in_question(&self) -> Option<&UpdatePayload> {
+        match &self.question {
+            Some(Question {
+                about: Subject::Update(update),
+                ..
+            }) => Some(update),
+            _ => None,
         }
     }
 
@@ -1387,6 +1615,44 @@ async fn next_install_event(install: &mut Option<InstallSession>) -> InstallEven
         }
 
         finished = &mut session.task => InstallEvent::Finished(Box::new(finished)),
+    }
+}
+
+/// The controller's answer to the open question, or park when there is none.
+///
+/// The question stays where it is: the caller takes it once this completes.
+/// A future dropped by the `select!` before then leaves it in place, and the
+/// answer is still there to be read on the next turn of the loop.
+async fn next_answer(question: &mut Option<Question>) -> Option<Response> {
+    let Some(asked) = question else {
+        return std::future::pending().await;
+    };
+
+    match (&mut asked.answer).await {
+        Ok(answer) => answer,
+        // Panicked, which `Ipc::ask` has no business doing. No answer either
+        // way, and the fallback is the same.
+        Err(e) => {
+            log::warn!("ipc: the question to the controller did not finish: {e}");
+            None
+        }
+    }
+}
+
+/// Whether two offers are the same update as far as the controller's answer
+/// goes: the same firmware, or failing a UUID to compare, the same attempt.
+///
+/// The firmware is what the application decides about. NervesHub may make a
+/// new attempt at the same firmware, under a new `update_id`, after a
+/// reconnect, and that is not a new question.
+fn same_firmware(asked: &UpdatePayload, offered: &UpdatePayload) -> bool {
+    fn uuid(update: &UpdatePayload) -> Option<&str> {
+        update.firmware_meta.as_ref()?.uuid.as_deref()
+    }
+
+    match (uuid(asked), uuid(offered)) {
+        (Some(asked), Some(offered)) => asked == offered,
+        _ => asked.update_id.is_some() && asked.update_id == offered.update_id,
     }
 }
 
