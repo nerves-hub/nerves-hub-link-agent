@@ -186,7 +186,7 @@ impl Ipc {
 
     async fn serve(&self, stream: UnixStream) -> Result<(), Error> {
         let (read_half, mut write_half) = stream.into_split();
-        let mut lines = BufReader::new(read_half).lines();
+        let mut lines = Lines::new(read_half);
 
         // Nothing is accepted before `hello`, so the role is known before the
         // connection can do anything that depends on it.
@@ -285,7 +285,7 @@ impl Ipc {
 
     async fn pump(
         &self,
-        lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+        lines: &mut Lines<tokio::net::unix::OwnedReadHalf>,
         write_half: &mut tokio::net::unix::OwnedWriteHalf,
         mut controller_rx: Option<mpsc::Receiver<Pending>>,
         subscriptions: Vec<String>,
@@ -436,6 +436,81 @@ impl Ipc {
     }
 }
 
+/// The longest line an application may send.
+///
+/// A frame is a method name and a few short fields; the largest is a batch of
+/// metrics. This is generous for all of them and small enough that a client
+/// cannot make the agent hold much.
+const MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// Lines from a connection, none longer than [`MAX_LINE_BYTES`].
+///
+/// Used instead of tokio's `lines()`, which buffers until a newline however
+/// long that takes, so any client able to open the socket, observers included,
+/// could exhaust the device's memory and take down the process that updates
+/// it. A line over the limit is an error that ends the connection, since a
+/// stream that has lost its framing cannot recover.
+struct Lines<R> {
+    reader: BufReader<R>,
+    /// The line so far. Kept here rather than in `next_line` so that a call
+    /// dropped part-way through, as `select!` does, loses nothing.
+    partial: Vec<u8>,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> Lines<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader: BufReader::new(reader),
+            partial: Vec::new(),
+        }
+    }
+
+    /// The next line without its `\n` or `\r\n`, or `None` at the end.
+    ///
+    /// Errors on a line over [`MAX_LINE_BYTES`]; invalid UTF-8 is replaced, not
+    /// refused.
+    async fn next_line(&mut self) -> Result<Option<String>, Error> {
+        loop {
+            let available = self.reader.fill_buf().await?;
+
+            if available.is_empty() {
+                if self.partial.is_empty() {
+                    return Ok(None);
+                }
+
+                // A last line with no newline after it, as `lines()` gives.
+                return Ok(Some(self.take()));
+            }
+
+            let newline = available.iter().position(|byte| *byte == b'\n');
+            let taken = newline.unwrap_or(available.len());
+
+            self.partial.extend_from_slice(&available[..taken]);
+            self.reader.consume(taken + usize::from(newline.is_some()));
+
+            if self.partial.len() > MAX_LINE_BYTES {
+                return Err(Error::Ipc(format!(
+                    "client sent a line longer than {MAX_LINE_BYTES} bytes"
+                )));
+            }
+
+            if newline.is_some() {
+                return Ok(Some(self.take()));
+            }
+        }
+    }
+
+    fn take(&mut self) -> String {
+        let mut line = std::mem::take(&mut self.partial);
+
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+
+        String::from_utf8_lossy(&line).into_owned()
+    }
+}
+
 fn error(code: &str, message: &str) -> Response {
     Response::Err {
         error: ErrorBody {
@@ -553,6 +628,48 @@ fn set_mode(path: &Path, mode: u32) -> Result<(), Error> {
 
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
         .map_err(|e| Error::Ipc(format!("chmod {}: {e}", path.display())))
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lines_come_out_one_at_a_time() {
+        let mut lines = Lines::new(&b"one\ntwo\r\n\nlast"[..]);
+
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("one"));
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("two"));
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some(""));
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("last"));
+        assert_eq!(lines.next_line().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_line_with_no_end_is_refused() {
+        use tokio::io::AsyncReadExt;
+
+        let endless = tokio::io::repeat(b'x').take(64 * 1024 * 1024);
+        let mut lines = Lines::new(endless);
+
+        let error = lines.next_line().await.expect_err("should give up");
+
+        assert!(error.to_string().contains("longer than"), "{error}");
+        assert!(lines.partial.len() <= MAX_LINE_BYTES + 16 * 1024);
+    }
+
+    #[tokio::test]
+    async fn a_line_at_the_limit_is_fine() {
+        let mut input = vec![b'x'; MAX_LINE_BYTES];
+        input.push(b'\n');
+
+        let mut lines = Lines::new(&input[..]);
+
+        assert_eq!(
+            lines.next_line().await.unwrap().unwrap().len(),
+            MAX_LINE_BYTES
+        );
+    }
 }
 
 #[cfg(test)]
