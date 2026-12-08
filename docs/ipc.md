@@ -20,7 +20,7 @@ application's `"1"` are different requests.
 ## Connecting
 
 The first line an application sends is `hello`; nothing else is accepted before
-it.
+it. A connection that has not sent it within 10 seconds is closed.
 
 ```json
 {"type":"hello","name":"line-controller","role":"controller","api":1,
@@ -34,7 +34,12 @@ it.
 `role` is `observer` (default) or `controller`.
 
 - **observer** — receives subscribed events, may call methods, is never asked to
-  decide anything. Any number may connect.
+  decide anything. At most 28 at once; past that, a `hello` that subscribes to
+  something is refused with `too_many_observers`. One that subscribes to
+  nothing, as a one-off `agent-ctl status` or `mark-valid` does, is still let
+  in on one of three places kept for it, but closed after 10 seconds. That is
+  time for a few requests, and a request still being answered then is answered
+  first.
 - **controller** — additionally answers `update_available` and `reboot_request`.
   **At most one.** A second is refused with `controller_taken` rather than
   replacing the first: two processes each believing they decide whether the

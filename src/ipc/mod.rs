@@ -58,8 +58,26 @@ const MAX_CONNECTIONS: usize = 32;
 ///
 /// Fewer than [`MAX_CONNECTIONS`], so that observers cannot between them hold
 /// every connection there is. The difference is kept for the controller and
-/// for a one-off `agent-ctl`, which is how a boot gets marked valid.
+/// for short visits, which is how a one-off `agent-ctl` gets in, and so how a
+/// boot gets marked valid.
 const MAX_OBSERVERS: usize = MAX_CONNECTIONS - 4;
+
+/// How many observers past [`MAX_OBSERVERS`] may be in on a short visit.
+///
+/// A visit is for an observer that subscribes to nothing, as a one-off
+/// `agent-ctl status`, `mark-valid` or `reboot` does, so that however many
+/// applications are watching, those still get in. One fewer than the places
+/// left over, so that the last is always the controller's.
+const MAX_VISITORS: usize = MAX_CONNECTIONS - MAX_OBSERVERS - 1;
+
+/// How long a visit lasts: enough for a command, not enough to stay.
+#[cfg(not(test))]
+const VISIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Under test, short enough to wait out and long enough to fill every place
+/// before the first visit ends.
+#[cfg(test)]
+const VISIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long a new connection has to say `hello`.
 ///
@@ -88,6 +106,8 @@ pub struct Ipc {
     commands: mpsc::Sender<Command>,
     /// Places for observers. See [`MAX_OBSERVERS`].
     observers: Arc<tokio::sync::Semaphore>,
+    /// Places for visits. See [`MAX_VISITORS`].
+    visitors: Arc<tokio::sync::Semaphore>,
 }
 
 impl Ipc {
@@ -151,6 +171,7 @@ impl Ipc {
             events,
             commands,
             observers: Arc::new(tokio::sync::Semaphore::new(MAX_OBSERVERS)),
+            visitors: Arc::new(tokio::sync::Semaphore::new(MAX_VISITORS)),
         };
 
         let accepting = ipc.clone();
@@ -249,17 +270,10 @@ impl Ipc {
                 subscribe,
             }) => {
                 if api != API_VERSION {
-                    let refusal = Frame::Response {
-                        id: "hello".into(),
-                        result: Response::Err {
-                            error: ErrorBody {
-                                code: "api_mismatch".into(),
-                                message: format!(
-                                    "agent speaks api {API_VERSION}, you asked for {api}"
-                                ),
-                            },
-                        },
-                    };
+                    let refusal = hello_refusal(
+                        "api_mismatch",
+                        &format!("agent speaks api {API_VERSION}, you asked for {api}"),
+                    );
 
                     write_line(&mut write_half, &refusal).await?;
                     return Ok(());
@@ -279,15 +293,10 @@ impl Ipc {
             let mut slot = self.controller.lock().await;
 
             if slot.is_some() {
-                let refusal = Frame::Response {
-                    id: "hello".into(),
-                    result: Response::Err {
-                        error: ErrorBody {
-                            code: "controller_taken".into(),
-                            message: "another connection is already the controller".into(),
-                        },
-                    },
-                };
+                let refusal = hello_refusal(
+                    "controller_taken",
+                    "another connection is already the controller",
+                );
 
                 drop(slot);
                 write_line(&mut write_half, &refusal).await?;
@@ -300,29 +309,37 @@ impl Ipc {
         }
 
         // An observer may stay for as long as it likes, so observers have
-        // their own limit, below the limit on connections. What is left over
-        // is always there for a controller, or for `agent-ctl mark-valid`,
-        // however many observers are watching.
-        let _place = if role == Role::Observer {
+        // their own limit, below the limit on connections. Past it, one that
+        // subscribes to nothing is let in on a short visit instead, so that a
+        // one-off `agent-ctl mark-valid` gets in however many observers are
+        // watching. The last place is always there for a controller.
+        let (_place, visit_ends) = if role == Role::Observer {
             match Arc::clone(&self.observers).try_acquire_owned() {
-                Ok(place) => Some(place),
+                Ok(place) => (Some(place), None),
                 Err(_) => {
-                    let refusal = Frame::Response {
-                        id: "hello".into(),
-                        result: Response::Err {
-                            error: ErrorBody {
-                                code: "too_many_observers".into(),
-                                message: format!("{MAX_OBSERVERS} observers are already connected"),
-                            },
-                        },
+                    let visit = if subscriptions.is_empty() {
+                        Arc::clone(&self.visitors).try_acquire_owned().ok()
+                    } else {
+                        None
                     };
 
-                    write_line(&mut write_half, &refusal).await?;
-                    return Ok(());
+                    let Some(place) = visit else {
+                        let refusal = hello_refusal(
+                            "too_many_observers",
+                            &format!("{MAX_OBSERVERS} observers are already connected"),
+                        );
+
+                        write_line(&mut write_half, &refusal).await?;
+                        return Ok(());
+                    };
+
+                    let ends = tokio::time::Instant::now() + VISIT_LIMIT;
+
+                    (Some(place), Some(ends))
                 }
             }
         } else {
-            None
+            (None, None)
         };
 
         let update_tool = self.shared.lock().await.update_tool.clone();
@@ -338,10 +355,19 @@ impl Ipc {
         )
         .await?;
 
-        log::info!("ipc: {name} connected as {role:?}");
+        match visit_ends {
+            Some(_) => log::info!("ipc: {name} connected as {role:?}, for {VISIT_LIMIT:?}"),
+            None => log::info!("ipc: {name} connected as {role:?}"),
+        }
 
         let result = self
-            .pump(&mut lines, &mut write_half, controller_rx, subscriptions)
+            .pump(
+                &mut lines,
+                &mut write_half,
+                controller_rx,
+                subscriptions,
+                visit_ends,
+            )
             .await;
 
         if role == Role::Controller {
@@ -361,6 +387,7 @@ impl Ipc {
         write_half: &mut tokio::net::unix::OwnedWriteHalf,
         mut controller_rx: Option<mpsc::Receiver<Pending>>,
         subscriptions: Vec<String>,
+        visit_ends: Option<tokio::time::Instant>,
     ) -> Result<(), Error> {
         let mut events = self.events.subscribe();
         let mut subscriptions = subscriptions;
@@ -379,7 +406,20 @@ impl Ipc {
                 }
             };
 
+            // `None` for all but a visit. Only waited on between frames, so a
+            // request being answered when the visit ends is answered first.
+            let visit_over = async {
+                match visit_ends {
+                    Some(ends) => tokio::time::sleep_until(ends).await,
+                    None => std::future::pending().await,
+                }
+            };
+
             tokio::select! {
+                () = visit_over => {
+                    return Err(Error::Ipc(format!("visit ended after {VISIT_LIMIT:?}")));
+                }
+
                 line = lines.next_line() => {
                     let Some(line) = line? else { return Ok(()) };
 
@@ -589,6 +629,14 @@ fn error(code: &str, message: &str) -> Response {
             code: code.into(),
             message: message.into(),
         },
+    }
+}
+
+/// The answer to a `hello` the agent turns down.
+fn hello_refusal(code: &str, message: &str) -> Frame {
+    Frame::Response {
+        id: "hello".into(),
+        result: error(code, message),
     }
 }
 
@@ -848,22 +896,40 @@ mod connection_tests {
         path
     }
 
-    /// Say hello as `role` and return the agent's answer.
-    async fn hello(path: &Path, role: &str) -> Option<String> {
-        connected(path, role).await.map(|(_, answer)| answer)
+    /// An observer that subscribes to something, and so means to stay.
+    const WATCHING: &str =
+        r#"{"type":"hello","name":"t","role":"observer","api":1,"subscribe":["connection"]}"#;
+
+    /// An observer that subscribes to nothing, as `agent-ctl status` is.
+    const CALLING: &str = r#"{"type":"hello","name":"t","role":"observer","api":1}"#;
+
+    const CONTROLLER: &str = r#"{"type":"hello","name":"t","role":"controller","api":1}"#;
+
+    /// Say `greeting` and return the agent's answer.
+    async fn hello(path: &Path, greeting: &str) -> Option<String> {
+        connected(path, greeting).await.map(|(_, answer)| answer)
     }
 
     /// The same, keeping the connection, which holds its place while it lives.
-    async fn connected(path: &Path, role: &str) -> Option<(UnixStream, String)> {
+    async fn connected(path: &Path, greeting: &str) -> Option<(UnixStream, String)> {
         let mut stream = UnixStream::connect(path).await.ok()?;
 
-        let greeting =
-            format!("{{\"type\":\"hello\",\"name\":\"t\",\"role\":\"{role}\",\"api\":1}}\n");
-        stream.write_all(greeting.as_bytes()).await.ok()?;
+        stream
+            .write_all(format!("{greeting}\n").as_bytes())
+            .await
+            .ok()?;
 
+        let answer = read_line(&mut stream).await?;
+
+        Some((stream, answer))
+    }
+
+    /// The next line from the agent, or `None` if there is none within two
+    /// seconds.
+    async fn read_line(stream: &mut UnixStream) -> Option<String> {
         // A byte at a time, so that nothing past the newline is taken from
-        // the stream that is handed back.
-        let mut answer = Vec::new();
+        // the stream.
+        let mut line = Vec::new();
         let mut byte = [0u8; 1];
 
         let read = async {
@@ -874,7 +940,7 @@ mod connection_tests {
                     break;
                 }
 
-                answer.push(byte[0]);
+                line.push(byte[0]);
             }
         };
 
@@ -882,9 +948,9 @@ mod connection_tests {
             .await
             .ok()?;
 
-        let answer = String::from_utf8(answer).ok()?;
+        let line = String::from_utf8(line).ok()?;
 
-        (!answer.is_empty()).then_some((stream, answer))
+        (!line.is_empty()).then_some(line)
     }
 
     /// Observers can stay connected indefinitely, so they are not allowed to
@@ -898,27 +964,77 @@ mod connection_tests {
         let mut held = Vec::new();
         for _ in 0..MAX_OBSERVERS {
             held.push(
-                connected(&path, "observer")
+                connected(&path, WATCHING)
                     .await
                     .expect("an observer's place"),
             );
         }
 
         // Observers have no more places, and are told so.
-        let refused = hello(&path, "observer").await.unwrap();
+        let refused = hello(&path, WATCHING).await.unwrap();
         assert!(refused.contains("too_many_observers"), "{refused}");
 
         // The controller still gets in, which is what the difference between
         // the two limits is for.
-        let controller = connected(&path, "controller").await;
+        let controller = connected(&path, CONTROLLER).await;
         assert!(controller.is_some(), "observers kept the controller out");
 
         // And an observer does once one of the others has gone.
         held.pop();
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
-        let welcomed = hello(&path, "observer").await.unwrap();
+        let welcomed = hello(&path, WATCHING).await.unwrap();
         assert!(welcomed.contains("welcome"), "{welcomed}");
+    }
+
+    /// `agent-ctl mark-valid` says hello as an observer that subscribes to
+    /// nothing, so with every observer's place taken it is let in on a visit.
+    #[tokio::test]
+    async fn a_one_off_command_gets_in_past_the_observer_limit() {
+        use tokio::io::AsyncReadExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = bound(dir.path()).await;
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_OBSERVERS {
+            held.push(
+                connected(&path, WATCHING)
+                    .await
+                    .expect("an observer's place"),
+            );
+        }
+
+        let mut visits = Vec::new();
+        for _ in 0..MAX_VISITORS {
+            let (visit, welcome) = connected(&path, CALLING).await.expect("a visit");
+            assert!(welcome.contains("welcome"), "{welcome}");
+
+            visits.push(visit);
+        }
+
+        // Visits have a limit of their own, which leaves the controller its
+        // place.
+        let refused = hello(&path, CALLING).await.unwrap();
+        assert!(refused.contains("too_many_observers"), "{refused}");
+
+        let controller = connected(&path, CONTROLLER).await;
+        assert!(controller.is_some(), "visits kept the controller out");
+
+        // A visit can do what it came for.
+        let visit = &mut visits[0];
+        visit
+            .write_all(b"{\"type\":\"request\",\"id\":\"1\",\"method\":\"status\"}\n")
+            .await
+            .unwrap();
+
+        let status = read_line(visit).await.unwrap();
+        assert!(status.contains("pending_validation"), "{status}");
+
+        // And then the agent ends it, though it has not hung up.
+        let mut rest = Vec::new();
+        let ended = tokio::time::timeout(VISIT_LIMIT * 2, visit.read_to_end(&mut rest)).await;
+        assert!(matches!(ended, Ok(Ok(0))), "the visit did not end");
     }
 
     /// A connection that never says hello gives its place up.
@@ -936,7 +1052,7 @@ mod connection_tests {
         // still open on this side; it is the agent that lets go of them.
         tokio::time::sleep(HELLO_TIMEOUT * 2).await;
 
-        let welcomed = hello(&path, "observer").await.unwrap();
+        let welcomed = hello(&path, WATCHING).await.unwrap();
         assert!(welcomed.contains("welcome"), "{welcomed}");
 
         drop(silent);
