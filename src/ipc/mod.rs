@@ -66,11 +66,12 @@ const MAX_OBSERVERS: usize = MAX_CONNECTIONS - 4;
 ///
 /// A visit is for an observer that subscribes to nothing, as a one-off
 /// `agent-ctl status`, `mark-valid` or `reboot` does, so that however many
-/// applications are watching, those still get in. One fewer than the places
-/// left over, so that the last is always the controller's.
+/// applications are watching, those still get in. It is one request; see
+/// [`Ipc::visit`]. One fewer than the places left over, so that the last is
+/// always the controller's.
 const MAX_VISITORS: usize = MAX_CONNECTIONS - MAX_OBSERVERS - 1;
 
-/// How long a visit lasts: enough for a command, not enough to stay.
+/// How long a visit has to make its request, and then to take the answer.
 #[cfg(not(test))]
 const VISIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -310,12 +311,12 @@ impl Ipc {
 
         // An observer may stay for as long as it likes, so observers have
         // their own limit, below the limit on connections. Past it, one that
-        // subscribes to nothing is let in on a short visit instead, so that a
-        // one-off `agent-ctl mark-valid` gets in however many observers are
-        // watching. The last place is always there for a controller.
-        let (_place, visit_ends) = if role == Role::Observer {
+        // subscribes to nothing is let in for a single request instead, so
+        // that a one-off `agent-ctl mark-valid` gets in however many observers
+        // are watching. The last place is always there for a controller.
+        let (_place, visiting) = if role == Role::Observer {
             match Arc::clone(&self.observers).try_acquire_owned() {
-                Ok(place) => (Some(place), None),
+                Ok(place) => (Some(place), false),
                 Err(_) => {
                     let visit = if subscriptions.is_empty() {
                         Arc::clone(&self.visitors).try_acquire_owned().ok()
@@ -333,13 +334,11 @@ impl Ipc {
                         return Ok(());
                     };
 
-                    let ends = tokio::time::Instant::now() + VISIT_LIMIT;
-
-                    (Some(place), Some(ends))
+                    (Some(place), true)
                 }
             }
         } else {
-            (None, None)
+            (None, false)
         };
 
         let update_tool = self.shared.lock().await.update_tool.clone();
@@ -355,20 +354,16 @@ impl Ipc {
         )
         .await?;
 
-        match visit_ends {
-            Some(_) => log::info!("ipc: {name} connected as {role:?}, for {VISIT_LIMIT:?}"),
-            None => log::info!("ipc: {name} connected as {role:?}"),
-        }
+        let result = if visiting {
+            log::info!("ipc: {name} connected as {role:?}, for one request");
 
-        let result = self
-            .pump(
-                &mut lines,
-                &mut write_half,
-                controller_rx,
-                subscriptions,
-                visit_ends,
-            )
-            .await;
+            self.visit(&mut lines, &mut write_half).await
+        } else {
+            log::info!("ipc: {name} connected as {role:?}");
+
+            self.pump(&mut lines, &mut write_half, controller_rx, subscriptions)
+                .await
+        };
 
         if role == Role::Controller {
             // Dropping the sender is what makes an outstanding `ask` resolve
@@ -387,7 +382,6 @@ impl Ipc {
         write_half: &mut tokio::net::unix::OwnedWriteHalf,
         mut controller_rx: Option<mpsc::Receiver<Pending>>,
         subscriptions: Vec<String>,
-        visit_ends: Option<tokio::time::Instant>,
     ) -> Result<(), Error> {
         let mut events = self.events.subscribe();
         let mut subscriptions = subscriptions;
@@ -406,20 +400,7 @@ impl Ipc {
                 }
             };
 
-            // `None` for all but a visit. Only waited on between frames, so a
-            // request being answered when the visit ends is answered first.
-            let visit_over = async {
-                match visit_ends {
-                    Some(ends) => tokio::time::sleep_until(ends).await,
-                    None => std::future::pending().await,
-                }
-            };
-
             tokio::select! {
-                () = visit_over => {
-                    return Err(Error::Ipc(format!("visit ended after {VISIT_LIMIT:?}")));
-                }
-
                 line = lines.next_line() => {
                     let Some(line) = line? else { return Ok(()) };
 
@@ -478,6 +459,67 @@ impl Ipc {
                 }
             }
         }
+    }
+
+    /// Serve a visit past the limit on observers: one request, then the
+    /// connection is closed. See [`MAX_VISITORS`].
+    ///
+    /// One request rather than a stretch of time, so that the place is free
+    /// again as soon as the command is answered, and so that an application
+    /// that means to stay, publishing metrics or subscribing later, is told it
+    /// cannot rather than welcomed and then cut off.
+    async fn visit(
+        &self,
+        lines: &mut Lines<tokio::net::unix::OwnedReadHalf>,
+        write_half: &mut tokio::net::unix::OwnedWriteHalf,
+    ) -> Result<(), Error> {
+        let next_request = async {
+            loop {
+                match lines.next_line().await? {
+                    Some(line) if line.trim().is_empty() => {}
+                    other => return Ok::<_, Error>(other),
+                }
+            }
+        };
+
+        let Some(line) = tokio::time::timeout(VISIT_LIMIT, next_request)
+            .await
+            .map_err(|_| Error::Ipc(format!("visit sent no request within {VISIT_LIMIT:?}")))??
+        else {
+            return Ok(());
+        };
+
+        let Ok(Frame::Request { id, method }) = serde_json::from_str::<Frame>(&line) else {
+            return Err(Error::Ipc(
+                "visit sent something other than a request".into(),
+            ));
+        };
+
+        let result = match method {
+            Method::Status | Method::MarkValid | Method::Reboot { .. } => {
+                self.handle_method(method, &mut Vec::new()).await
+            }
+            _ => error(
+                "too_many_observers",
+                &format!(
+                    "{MAX_OBSERVERS} observers are already connected, so this connection \
+                     may only make one call to status, mark_valid or reboot"
+                ),
+            ),
+        };
+
+        // Bounded, so that a visitor that has stopped reading cannot keep its
+        // place by never taking the answer.
+        tokio::time::timeout(
+            VISIT_LIMIT,
+            write_line(write_half, &Frame::Response { id, result }),
+        )
+        .await
+        .map_err(|_| {
+            Error::Ipc(format!(
+                "visit did not take its answer within {VISIT_LIMIT:?}"
+            ))
+        })?
     }
 
     async fn handle_method(&self, method: Method, subscriptions: &mut Vec<String>) -> Response {
@@ -987,12 +1029,29 @@ mod connection_tests {
         assert!(welcomed.contains("welcome"), "{welcomed}");
     }
 
+    /// Whether the agent has closed `stream` within `within`.
+    async fn closed(stream: &mut UnixStream, within: std::time::Duration) -> bool {
+        use tokio::io::AsyncReadExt;
+
+        let mut rest = Vec::new();
+
+        matches!(
+            tokio::time::timeout(within, stream.read_to_end(&mut rest)).await,
+            Ok(Ok(0))
+        )
+    }
+
+    async fn request(stream: &mut UnixStream, method: &str) -> String {
+        let request = format!("{{\"type\":\"request\",\"id\":\"1\",{method}}}\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+
+        read_line(stream).await.expect("an answer")
+    }
+
     /// `agent-ctl mark-valid` says hello as an observer that subscribes to
     /// nothing, so with every observer's place taken it is let in on a visit.
     #[tokio::test]
     async fn a_one_off_command_gets_in_past_the_observer_limit() {
-        use tokio::io::AsyncReadExt;
-
         let dir = tempfile::tempdir().unwrap();
         let path = bound(dir.path()).await;
 
@@ -1021,20 +1080,37 @@ mod connection_tests {
         let controller = connected(&path, CONTROLLER).await;
         assert!(controller.is_some(), "visits kept the controller out");
 
-        // A visit can do what it came for.
-        let visit = &mut visits[0];
-        visit
-            .write_all(b"{\"type\":\"request\",\"id\":\"1\",\"method\":\"status\"}\n")
-            .await
-            .unwrap();
+        let [called, staying, silent] = &mut visits[..] else {
+            panic!("expected {MAX_VISITORS} visits");
+        };
 
-        let status = read_line(visit).await.unwrap();
+        // A visit can do what it came for, and is closed once it has, long
+        // before its time runs out.
+        let status = request(called, r#""method":"status""#).await;
         assert!(status.contains("pending_validation"), "{status}");
+        assert!(
+            closed(called, VISIT_LIMIT / 2).await,
+            "the visit stayed open"
+        );
 
-        // And then the agent ends it, though it has not hung up.
-        let mut rest = Vec::new();
-        let ended = tokio::time::timeout(VISIT_LIMIT * 2, visit.read_to_end(&mut rest)).await;
-        assert!(matches!(ended, Ok(Ok(0))), "the visit did not end");
+        // One that means to stay is told it cannot, rather than being let in
+        // and later cut off.
+        let refused = request(
+            staying,
+            r#""method":"subscribe","params":{"events":["connection"]}"#,
+        )
+        .await;
+        assert!(refused.contains("too_many_observers"), "{refused}");
+        assert!(
+            closed(staying, VISIT_LIMIT / 2).await,
+            "the visit stayed open"
+        );
+
+        // And one that asks nothing gives its place up when its time is out.
+        assert!(
+            closed(silent, VISIT_LIMIT * 2).await,
+            "the visit never ended"
+        );
     }
 
     /// A connection that never says hello gives its place up.

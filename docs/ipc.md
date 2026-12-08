@@ -37,9 +37,10 @@ it. A connection that has not sent it within 10 seconds is closed.
   decide anything. At most 28 at once; past that, a `hello` that subscribes to
   something is refused with `too_many_observers`. One that subscribes to
   nothing, as a one-off `agent-ctl status` or `mark-valid` does, is still let
-  in on one of three places kept for it, but closed after 10 seconds. That is
-  time for a few requests, and a request still being answered then is answered
-  first.
+  in on one of three places kept for it, for a single `status`, `mark_valid`
+  or `reboot`. Any other method is answered with `too_many_observers`. The
+  connection is closed after the answer, or after 10 seconds if no request
+  comes.
 - **controller** — additionally answers `update_available` and `reboot_request`.
   **At most one.** A second is refused with `controller_taken` rather than
   replacing the first: two processes each believing they decide whether the
