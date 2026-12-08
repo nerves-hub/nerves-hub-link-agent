@@ -71,7 +71,8 @@ const MAX_OBSERVERS: usize = MAX_CONNECTIONS - 4;
 /// always the controller's.
 const MAX_VISITORS: usize = MAX_CONNECTIONS - MAX_OBSERVERS - 1;
 
-/// How long a visit has to make its request, and then to take the answer.
+/// How long a visit has to make its request, for the agent to get to it, and
+/// to take the answer.
 #[cfg(not(test))]
 const VISIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
