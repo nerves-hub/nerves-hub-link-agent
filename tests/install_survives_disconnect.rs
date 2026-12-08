@@ -15,7 +15,13 @@
 //! That rejoin also has to say what it is installing. NervesHub abandons the
 //! open update of a device that joins without `currently_downloading_uuid`, so
 //! a reconnect that stayed quiet would lose the server's record of an install
-//! that is going fine. A join once the install is over has to say nothing.
+//! that is going fine. A join once NervesHub knows how the install ended has
+//! to say nothing.
+//!
+//! An install can also end with no socket at all. It settles there and then,
+//! so an application can mark the boot valid offline, and NervesHub hears how
+//! it went just after the next join -- a join that still names the install, as
+//! the one during it did.
 //!
 //! A NervesHub that names its updates (`update_id`) has every report name the
 //! update it is about, and every join name the update the device is still
@@ -31,6 +37,8 @@
 #![cfg(feature = "sandbox")]
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -81,7 +89,7 @@ enum Seen {
 struct Asked(String, Option<serde_json::Value>);
 
 /// When the fake server hangs up on the device's first connection.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone)]
 enum HangUp {
     /// It doesn't.
     Never,
@@ -93,6 +101,28 @@ enum HangUp {
     /// As `MidInstall`, and then it refuses every connection after, so the
     /// install ends with the device offline.
     ForGood,
+    /// As `ForGood` until the flag is set, and then it accepts again: the
+    /// device's network coming back.
+    UntilBack(Arc<AtomicBool>),
+}
+
+impl HangUp {
+    /// Whether it hangs up on the first connection mid-install.
+    fn mid_install(&self) -> bool {
+        matches!(
+            self,
+            HangUp::MidInstall | HangUp::ForGood | HangUp::UntilBack(_)
+        )
+    }
+
+    /// Whether it refuses connections after the first, for now.
+    fn offline(&self) -> bool {
+        match self {
+            HangUp::ForGood => true,
+            HangUp::UntilBack(back) => !back.load(Ordering::SeqCst),
+            _ => false,
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -179,9 +209,9 @@ async fn the_agent_reconnects_while_an_install_is_still_running() {
 }
 
 /// Offline, an application's reboot is refused while an install is writing,
-/// as an operator's is, and only then. A finished install has written all it
-/// will and cannot be reported until a session comes back, so it is no reason
-/// to wait.
+/// as an operator's is, and only then. A finished install settles offline, and
+/// its report to NervesHub, which has to wait for a session, is no reason to
+/// hold the reboot.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_application_reboot_waits_only_for_a_running_install() {
     let work = scratch("reboot-mid-install");
@@ -244,9 +274,188 @@ async fn an_application_reboot_waits_only_for_a_running_install() {
     );
 }
 
+/// An install that finishes with the device offline settles there and then:
+/// the tool comes back, so an application can mark the boot valid without
+/// waiting for a NervesHub it cannot reach. Until then `mark_valid` is
+/// refused, because the install is writing.
+#[tokio::test(flavor = "multi_thread")]
+async fn mark_valid_works_once_an_install_finishes_offline() {
+    let work = scratch("mark-valid-offline");
+    let firmware = write_firmware(&work);
+
+    let (firmware_url, _http) = serve_file(&firmware).await;
+    let (events, mut seen) = mpsc::unbounded_channel();
+    let ws_port = fake_nerveshub(firmware_url, events, HangUp::ForGood, Some(UPDATE_ID)).await;
+
+    let config = config(&work, ws_port, Device::default());
+    let socket = config.ipc.socket.clone();
+    let tool = Tool::build(&config.update_tool).expect("sandbox tool");
+    let mut agent = Agent::new(config, "agent-test-09".into(), tool)
+        .await
+        .expect("agent");
+
+    let mut log = Vec::new();
+
+    tokio::select! {
+        outcome = agent.run() => panic!("the agent stopped: {outcome:?}"),
+
+        validated = tokio::time::timeout(PATIENCE, validate_offline(&socket, &mut seen, &mut log)) => {
+            if validated.is_err() {
+                panic!("mark_valid was still refused after {PATIENCE:?}; got as far as {log:?}");
+            }
+        }
+    }
+
+    let installed = work.join("sandbox").join(format!("{TARGET_UUID}.fw"));
+    assert!(
+        installed.exists(),
+        "marked valid before the install finished: {} is missing",
+        installed.display()
+    );
+
+    log.extend(drain(&mut seen));
+    assert!(
+        !log.iter()
+            .any(|event| matches!(event, Seen::Joined(connection, ..) if *connection > 1)),
+        "the device got a session back, so this says nothing about offline: {log:?}"
+    );
+}
+
+/// NervesHub hears how an install that finished offline went once the device
+/// is back, by name, just after a join that still names it. The join comes
+/// first, so NervesHub's record of the update has to survive it: a join that
+/// named nothing would have it abandon the update just before being told it
+/// worked.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_install_that_finished_offline_is_reported_on_rejoin() {
+    let work = scratch("reported-on-rejoin");
+    let firmware = write_firmware(&work);
+
+    let (firmware_url, _http) = serve_file(&firmware).await;
+    let (events, mut seen) = mpsc::unbounded_channel();
+    let back = Arc::new(AtomicBool::new(false));
+    let ws_port = fake_nerveshub(
+        firmware_url,
+        events,
+        HangUp::UntilBack(back.clone()),
+        Some(UPDATE_ID),
+    )
+    .await;
+
+    let config = config(&work, ws_port, Device::default());
+    let socket = config.ipc.socket.clone();
+    let tool = Tool::build(&config.update_tool).expect("sandbox tool");
+    let mut agent = Agent::new(config, "agent-test-10".into(), tool)
+        .await
+        .expect("agent");
+
+    let mut log = Vec::new();
+    let reported = |event: &Seen| {
+        matches!(event, Seen::Status(connection, status, _)
+            if *connection > 1 && matches!(status.as_str(), "completed" | "failed"))
+    };
+
+    tokio::select! {
+        outcome = agent.run() => panic!("the agent stopped: {outcome:?}"),
+
+        collected = tokio::time::timeout(PATIENCE, async {
+            // Settled offline, which a `mark_valid` that succeeds proves.
+            validate_offline(&socket, &mut seen, &mut log).await;
+
+            back.store(true, Ordering::SeqCst);
+
+            collect_until(&mut seen, &mut log, reported).await;
+        }) => {
+            if collected.is_err() {
+                panic!("the install was not reported within {PATIENCE:?}; got as far as {log:?}");
+            }
+        }
+    }
+
+    // The first join once the device is back.
+    let rejoined = log
+        .iter()
+        .position(|event| matches!(event, Seen::Joined(connection, ..) if *connection > 1))
+        .unwrap_or_else(|| panic!("never rejoined: {log:?}"));
+
+    let Seen::Joined(connection, ..) = log[rejoined] else {
+        unreachable!()
+    };
+
+    assert_eq!(
+        log[rejoined],
+        Seen::Joined(connection, Some(json!(TARGET_UUID)), Some(json!(UPDATE_ID))),
+        "the rejoin did not name the install whose outcome it had yet to report: {log:?}"
+    );
+
+    let completed = position(
+        &log,
+        &Seen::Status(connection, "completed".into(), Some(json!(UPDATE_ID))),
+    )
+    .unwrap_or_else(|| panic!("never reported the install completing on the rejoin: {log:?}"));
+
+    assert!(
+        rejoined < completed,
+        "reported before the join it needs: {log:?}"
+    );
+
+    // Connection 1 went at the first progress report, so the rejoin is the
+    // only place NervesHub could have heard it.
+    assert!(
+        !log.iter()
+            .any(|event| matches!(event, Seen::Status(1, status, _) if status == "completed")),
+        "reported completing before the socket dropped, so nothing was kept: {log:?}"
+    );
+}
+
+/// Wait for the install to start, then show that `mark_valid` is refused while
+/// it writes and succeeds once it has finished, all with the device offline.
+async fn validate_offline(socket: &Path, seen: &mut UnboundedReceiver<Seen>, log: &mut Vec<Seen>) {
+    // The first progress report: the install is provably running, and the
+    // fake NervesHub hangs up on it.
+    collect_until(seen, log, |event| matches!(event, Seen::Progress(..))).await;
+
+    let refused = mark_valid(socket).await;
+    assert!(refused.contains("mark_valid_failed"), "{refused}");
+    assert!(refused.contains("an install is in progress"), "{refused}");
+
+    loop {
+        let answer = mark_valid(socket).await;
+
+        if !answer.contains("\"error\"") {
+            return;
+        }
+
+        // Anything but the install still writing is a refusal this change
+        // was meant to end.
+        assert!(answer.contains("an install is in progress"), "{answer}");
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 /// Ask for a reboot on the agent's socket, as `agent-ctl reboot` does, and
 /// return the answer.
 async fn reboot(socket: &Path) -> String {
+    request(
+        socket,
+        json!({ "type": "request", "id": "1", "method": "reboot", "params": {} }),
+    )
+    .await
+}
+
+/// Mark the boot valid on the agent's socket, as `agent-ctl mark-valid` does,
+/// and return the answer.
+async fn mark_valid(socket: &Path) -> String {
+    request(
+        socket,
+        json!({ "type": "request", "id": "1", "method": "mark_valid" }),
+    )
+    .await
+}
+
+/// Send one request on a connection of its own, and return the answer.
+async fn request(socket: &Path, request: serde_json::Value) -> String {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let stream = tokio::net::UnixStream::connect(socket)
@@ -256,7 +465,6 @@ async fn reboot(socket: &Path) -> String {
     let mut lines = BufReader::new(read).lines();
 
     let hello = json!({ "type": "hello", "name": "test", "role": "observer", "api": 1 });
-    let request = json!({ "type": "request", "id": "1", "method": "reboot", "params": {} });
     write
         .write_all(format!("{hello}\n{request}\n").as_bytes())
         .await
@@ -420,14 +628,15 @@ async fn fake_nerveshub(
         while let Ok((stream, _)) = listener.accept().await {
             connection += 1;
 
-            // Offline from here on: the port answers, but no websocket does.
-            if hang_up == HangUp::ForGood && connection > 1 {
+            // Offline: the port answers, but no websocket does.
+            if hang_up.offline() && connection > 1 {
                 drop(stream);
                 continue;
             }
 
             let events = events.clone();
             let firmware_url = firmware_url.clone();
+            let hang_up = hang_up.clone();
 
             tokio::spawn(async move {
                 let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
@@ -481,9 +690,7 @@ async fn fake_nerveshub(
                             // progress rather than sleeping means the install is
                             // provably underway when the socket goes, on a slow
                             // machine as well as a fast one.
-                            if matches!(hang_up, HangUp::MidInstall | HangUp::ForGood)
-                                && connection == 1
-                            {
+                            if hang_up.mid_install() && connection == 1 {
                                 let _ = events.send(Seen::Dropped(connection));
                                 return;
                             }
@@ -501,7 +708,7 @@ async fn fake_nerveshub(
                             let named = message.payload.get("update_id").cloned();
                             let _ = events.send(Seen::Status(connection, status, named));
 
-                            if hang_up == HangUp::AfterInstall && connection == 1 && ended {
+                            if matches!(hang_up, HangUp::AfterInstall) && connection == 1 && ended {
                                 let _ = events.send(Seen::Dropped(connection));
                                 return;
                             }
