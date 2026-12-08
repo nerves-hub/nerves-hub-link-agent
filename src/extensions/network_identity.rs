@@ -166,17 +166,12 @@ mod tests {
             }],
         };
 
-        let report = identity.report();
-        let given_up = tokio::time::timeout(std::time::Duration::from_millis(300), report).await;
+        let mut report = Box::pin(identity.report());
+        let pid = crate::process_group::pid_while_running(report.as_mut(), &pidfile).await;
 
-        assert!(
-            given_up.is_err(),
-            "the report should still have been running"
-        );
+        drop(report);
 
-        let pid = std::fs::read_to_string(&pidfile).unwrap();
-
-        crate::extensions::tests::assert_gone(pid.trim(), "the report").await;
+        crate::process_group::assert_gone(&pid, "the report").await;
     }
 
     /// One limit for the report, however many sources it has.

@@ -594,13 +594,16 @@ fn default_firmware_file() -> PathBuf {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Ipc {
-    /// Where applications connect. Deleted and recreated at startup.
+    /// Where applications connect. Replaced at startup.
     #[serde(default = "default_socket")]
     pub socket: PathBuf,
-    /// Group that owns the socket. With `mode`, this is the *entire* access
-    /// control story: anyone who can open the socket can approve an update,
-    /// defer a reboot and read the device's identity. There is no
-    /// authentication on the socket itself.
+    /// Group that owns the socket, by name or by number. With `mode`, this is
+    /// the *entire* access control story: anyone who can open the socket can
+    /// approve an update, defer a reboot and read the device's identity. There
+    /// is no authentication on the socket itself.
+    ///
+    /// The agent has to be a member of the group, or root, to hand the socket
+    /// to it. If it cannot, or the group does not exist, it does not start.
     #[serde(default)]
     pub group: Option<String>,
     /// Socket permissions, octal. `0o660` with a `group` set is the intent.

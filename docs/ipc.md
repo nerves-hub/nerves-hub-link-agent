@@ -17,10 +17,16 @@ directions and both sides answer them.
 Request ids are per-direction and independent. The agent's `"1"` and the
 application's `"1"` are different requests.
 
+Answers need not come in the order the requests were sent. While a
+`mark_valid` or `reboot` waits on the agent, the connection's other requests
+are answered, and the agent's questions still arrive. A second `mark_valid` or
+`reboot` on the same connection before the first is answered is refused with
+`agent_busy`.
+
 ## Connecting
 
 The first line an application sends is `hello`; nothing else is accepted before
-it.
+it. A connection that has not sent it within 10 seconds is closed.
 
 ```json
 {"type":"hello","name":"line-controller","role":"controller","api":1,
@@ -34,7 +40,15 @@ it.
 `role` is `observer` (default) or `controller`.
 
 - **observer** — receives subscribed events, may call methods, is never asked to
-  decide anything. Any number may connect.
+  decide anything. At most 28 at once; past that, a `hello` that subscribes to
+  something is refused with `too_many_observers`. One that subscribes to
+  nothing, as a one-off `agent-ctl status` or `mark-valid` does, is still let
+  in as a visit, on one of three places kept for visits, for a single `status`,
+  `mark_valid` or `reboot`. Any other method is answered with
+  `too_many_observers`. The connection is closed after the answer, or after 10
+  seconds if no request comes. If the agent has not got to a visit's
+  `mark_valid` or `reboot` within 10 seconds, the visit is answered
+  `agent_busy`, and the request may still be carried out later.
 - **controller** — additionally answers `update_available` and `reboot_request`.
   **At most one.** A second is refused with `controller_taken` rather than
   replacing the first: two processes each believing they decide whether the
@@ -49,8 +63,8 @@ format it does not understand.
 | Method | Result |
 | --- | --- |
 | `status` | connection state, identifier, running firmware, update in flight, whether validation is still owed |
-| `mark_valid` | `{}` |
-| `reboot` | `{}` — does not return; the agent tells NervesHub, then reboots |
+| `mark_valid` | `{}`; NervesHub is told now if the agent has a session, otherwise on the next join. Refused with `mark_valid_failed` while an update is being installed, and after one until the agent next reaches NervesHub |
+| `reboot` | `{}`, after which the agent reboots, telling NervesHub first if it has a session. Refused with `reboot_refused` while an update is being installed |
 | `subscribe` | `{}` |
 | `metrics` | `{}` |
 
@@ -77,10 +91,11 @@ connection to NervesHub.
 Errors carry a stable code:
 
 ```json
-{"type":"response","id":"1","error":{"code":"not_connected","message":"no session with the server"}}
+{"type":"response","id":"1","error":{"code":"reboot_refused","message":"an install is in progress; ask again once it has finished"}}
 ```
 
-`not_connected`, `unknown_method`, `controller_taken`, `unsupported`.
+`unknown_method`, `controller_taken`, `too_many_observers`, `unsupported`,
+`mark_valid_failed`, `reboot_refused`, `agent_stopping`, `agent_busy`.
 
 ## Agent → application
 
@@ -208,3 +223,7 @@ immediately rather than leaving the agent parked on an id.
 There is none beyond the filesystem. Anyone who can open the socket can approve
 an update, defer a reboot, and read the device's identity — set `ipc.group` and
 `ipc.mode` accordingly.
+
+`ipc.group` is a group name or a numeric gid. The agent must be a member of it
+(or root) to give the socket to it, and refuses to start if it cannot. The
+socket appears at its path with its final mode and group already set.
