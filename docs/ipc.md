@@ -63,7 +63,7 @@ format it does not understand.
 | Method | Result |
 | --- | --- |
 | `status` | connection state, identifier, running firmware, update in flight, whether validation is still owed |
-| `mark_valid` | `{}` |
+| `mark_valid` | `{}`; NervesHub is told now if the agent has a session, otherwise on the next join. Refused with `mark_valid_failed` while an update is being installed, and after one until the agent next reaches NervesHub |
 | `reboot` | `{}`, after which the agent reboots, telling NervesHub first if it has a session. Refused with `reboot_refused` while an update is being installed |
 | `subscribe` | `{}` |
 | `metrics` | `{}` |

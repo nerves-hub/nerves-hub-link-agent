@@ -383,20 +383,30 @@ impl Agent {
             log::info!("reconnecting in {backoff}s");
 
             let backoff = tokio::time::sleep(std::time::Duration::from_secs(backoff));
-            tokio::pin!(backoff);
 
-            // Applications are answered while the agent waits, not only once
-            // it is connected. A device with no network would otherwise leave
-            // `agent-ctl reboot` and `mark-valid` waiting for a session that
-            // may never come.
-            loop {
-                tokio::select! {
-                    _ = &mut backoff => break,
-                    command = self.commands.recv() => match command {
-                        Some(command) => self.answer(command, None).await,
-                        None => return Ok(()),
-                    },
-                }
+            if self.answering_until(backoff).await.is_none() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Drive `until` to its end, answering applications meanwhile, or `None`
+    /// if the agent is shutting down first.
+    ///
+    /// Applications are answered while the agent waits between sessions and
+    /// while it connects, not only in a session. A device with no network
+    /// would otherwise leave `agent-ctl reboot` and `mark-valid` waiting for a
+    /// session that may never come.
+    async fn answering_until<T>(
+        &mut self,
+        until: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        tokio::pin!(until);
+
+        loop {
+            tokio::select! {
+                done = &mut until => return Some(done),
+                command = self.commands.recv() => self.answer(command?, None).await,
             }
         }
     }
@@ -407,18 +417,14 @@ impl Agent {
         let config = self.config.clone();
         let identifier = self.identifier.clone();
 
-        let connecting = Transport::connect(&config, &identifier);
-        tokio::pin!(connecting);
-
-        let mut transport = loop {
-            tokio::select! {
-                connected = &mut connecting => break connected?,
-                command = self.commands.recv() => match command {
-                    Some(command) => self.answer(command, None).await,
-                    None => return Ok(()),
-                },
-            }
+        let Some(connected) = self
+            .answering_until(Transport::connect(&config, &identifier))
+            .await
+        else {
+            return Ok(());
         };
+
+        let mut transport = connected?;
         let mut link = Link::new(DEVICE_API_VERSION, self.tool_name, &self.config.extensions);
 
         // Cached rather than asked for, when an install has the tool. What the
