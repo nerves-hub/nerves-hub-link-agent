@@ -17,6 +17,12 @@ directions and both sides answer them.
 Request ids are per-direction and independent. The agent's `"1"` and the
 application's `"1"` are different requests.
 
+Answers need not come in the order the requests were sent. While a
+`mark_valid` or `reboot` waits on the agent, the connection's other requests
+are answered, and the agent's questions still arrive. A second `mark_valid` or
+`reboot` on the same connection before the first is answered is refused with
+`agent_busy`.
+
 ## Connecting
 
 The first line an application sends is `hello`; nothing else is accepted before

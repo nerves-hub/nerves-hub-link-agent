@@ -228,8 +228,8 @@ pub struct Agent {
     /// This boot's ID, which is what makes `awaiting_reboot` safe to keep in a
     /// file. `None` off Linux, where nothing is kept.
     boot_id: Option<String>,
-    /// A boot was marked valid while there was no session to say so on. Said
-    /// on the next join.
+    /// A boot was marked valid and NervesHub has not been told, for want of a
+    /// session or because the send failed. Said on the next join.
     validation_unreported: bool,
 }
 

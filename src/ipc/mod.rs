@@ -52,6 +52,9 @@ pub enum Command {
 
 type Pending = (Method, oneshot::Sender<Response>);
 
+/// The response to a request still waiting on the agent.
+type Waiting<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Frame> + Send + 'a>>;
+
 /// How many applications may be connected at once.
 ///
 /// A device has a controller and a handful of observers. Without a limit a
@@ -400,12 +403,26 @@ impl Ipc {
         let mut outstanding: HashMap<String, oneshot::Sender<Response>> = HashMap::new();
         let mut next_id: u64 = 0;
 
+        // A `mark_valid` or `reboot` from this connection, waiting on the
+        // agent. Answered from the loop when the agent gets to it rather than
+        // awaited inline, because the agent may be waiting on this connection
+        // at the same moment, to put a question to the controller, and then
+        // neither would move until the question timed out.
+        let mut waiting: Option<Waiting<'_>> = None;
+
         loop {
             // `controller_rx` is None for an observer. A never-completing branch
             // keeps the select shape the same rather than duplicating the loop.
             let controller_next = async {
                 match controller_rx.as_mut() {
                     Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
+
+            let answered = async {
+                match waiting.as_mut() {
+                    Some(answer) => answer.await,
                     None => std::future::pending().await,
                 }
             };
@@ -419,10 +436,31 @@ impl Ipc {
                     }
 
                     match serde_json::from_str::<Frame>(&line) {
-                        Ok(Frame::Request { id, method }) => {
-                            let response = self.handle_method(method, &mut subscriptions).await;
-                            write_line(write_half, &Frame::Response { id, result: response }).await?;
-                        }
+                        Ok(Frame::Request { id, method }) => match method {
+                            // One at a time, so a client cannot pile them up.
+                            Method::MarkValid | Method::Reboot { .. } if waiting.is_some() => {
+                                let result = error(
+                                    "agent_busy",
+                                    "this connection's last mark_valid or reboot is still \
+                                     waiting on the agent; ask again once it is answered",
+                                );
+
+                                write_line(write_half, &Frame::Response { id, result }).await?;
+                            }
+
+                            Method::MarkValid | Method::Reboot { .. } => {
+                                waiting = Some(Box::pin(async move {
+                                    let result = self.handle_method(method, &mut Vec::new()).await;
+
+                                    Frame::Response { id, result }
+                                }));
+                            }
+
+                            method => {
+                                let response = self.handle_method(method, &mut subscriptions).await;
+                                write_line(write_half, &Frame::Response { id, result: response }).await?;
+                            }
+                        },
 
                         Ok(Frame::Response { id, result }) => {
                             match outstanding.remove(&id) {
@@ -438,6 +476,11 @@ impl Ipc {
                         Ok(_) => log::debug!("ipc: ignoring unexpected frame"),
                         Err(e) => log::warn!("ipc: undecodable frame: {e}"),
                     }
+                }
+
+                response = answered => {
+                    waiting = None;
+                    write_line(write_half, &response).await?;
                 }
 
                 pending = controller_next => {
@@ -1202,6 +1245,84 @@ mod connection_tests {
         assert!(
             closed(&mut visit, VISIT_LIMIT / 2).await,
             "the visit stayed open"
+        );
+    }
+
+    /// The agent may be waiting on the controller, to put a question to it,
+    /// while the controller waits on the agent for a `reboot`. The question
+    /// still reaches the controller, and the reboot is answered after it.
+    #[tokio::test]
+    async fn a_controller_waiting_on_the_agent_still_hears_its_questions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+        let shared = Arc::new(Mutex::new(Shared::default()));
+
+        let (ipc, mut commands) = Ipc::bind(&path, 0o600, None, shared).await.unwrap();
+
+        let (mut controller, _) = connected(&path, CONTROLLER).await.expect("the controller");
+        controller
+            .write_all(b"{\"type\":\"request\",\"id\":\"1\",\"method\":\"reboot\",\"params\":{}}\n")
+            .await
+            .unwrap();
+
+        // The agent takes the reboot and, before answering it, asks the
+        // controller something, as it does when an update arrives.
+        let agent = tokio::spawn(async move {
+            let Some(Command::Reboot { reply, .. }) = commands.recv().await else {
+                panic!("expected the reboot");
+            };
+
+            let answer = ipc.ask(Method::Identify, 2).await;
+            let _ = reply.send(Ok(()));
+
+            answer
+        });
+
+        let question = read_line(&mut controller)
+            .await
+            .expect("the agent's question");
+        assert!(question.contains("identify"), "{question}");
+
+        let id = serde_json::from_str::<serde_json::Value>(&question).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let answer = format!("{{\"type\":\"response\",\"id\":\"{id}\",\"result\":{{}}}}\n");
+        controller.write_all(answer.as_bytes()).await.unwrap();
+
+        let rebooting = read_line(&mut controller)
+            .await
+            .expect("the reboot's answer");
+        assert!(
+            rebooting.contains("\"id\":\"1\"") && !rebooting.contains("error"),
+            "{rebooting}"
+        );
+
+        assert!(agent.await.unwrap().is_some(), "the question timed out");
+    }
+
+    /// One `mark_valid` or `reboot` per connection waits on the agent at a
+    /// time. A second is refused rather than piling up.
+    #[tokio::test]
+    async fn a_second_command_while_one_waits_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = bound(dir.path()).await;
+
+        let (mut stream, _) = connected(&path, WATCHING).await.expect("an observer");
+        stream
+            .write_all(
+                b"{\"type\":\"request\",\"id\":\"1\",\"method\":\"mark_valid\"}\n\
+                  {\"type\":\"request\",\"id\":\"2\",\"method\":\"reboot\",\"params\":{}}\n",
+            )
+            .await
+            .unwrap();
+
+        // Nothing takes the agent's commands here, so the first never is
+        // answered, and the second is.
+        let refused = read_line(&mut stream).await.expect("an answer");
+        assert!(
+            refused.contains("\"id\":\"2\"") && refused.contains("agent_busy"),
+            "{refused}"
         );
     }
 
