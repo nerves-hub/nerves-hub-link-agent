@@ -309,11 +309,9 @@ impl Ipc {
             controller_rx = Some(rx);
         }
 
-        // An observer may stay for as long as it likes, so observers have
-        // their own limit, below the limit on connections. Past it, one that
-        // subscribes to nothing is let in for a single request instead, so
-        // that a one-off `agent-ctl mark-valid` gets in however many observers
-        // are watching. The last place is always there for a controller.
+        // Past the observer limit, one that subscribes to nothing is let in
+        // for a single request instead; see [`MAX_OBSERVERS`] and
+        // [`MAX_VISITORS`].
         let (_place, visiting) = if role == Role::Observer {
             match Arc::clone(&self.observers).try_acquire_owned() {
                 Ok(place) => (Some(place), false),
@@ -506,7 +504,8 @@ impl Ipc {
             // The agent carries these out from its session with NervesHub,
             // and between sessions they wait for the next one. A visit may not
             // hold its place that long, so it is refused while the agent is
-            // between sessions, and given up on after its time otherwise.
+            // between sessions, and otherwise stops waiting after its time,
+            // though a command already queued still runs.
             Method::MarkValid | Method::Reboot { .. } => {
                 let connection = self.shared.lock().await.connection;
 
@@ -1003,6 +1002,23 @@ mod connection_tests {
         Some((stream, answer))
     }
 
+    /// Take every observer's place, with connections that have each said
+    /// hello, or the deadline for it would free the place. Each holds its
+    /// place for as long as it is kept.
+    async fn fill_observers(path: &Path) -> Vec<(UnixStream, String)> {
+        let mut held = Vec::new();
+
+        for _ in 0..MAX_OBSERVERS {
+            held.push(
+                connected(path, WATCHING)
+                    .await
+                    .expect("an observer's place"),
+            );
+        }
+
+        held
+    }
+
     /// The next line from the agent, or `None` if there is none before a
     /// visit would have run out of time twice over.
     async fn read_line(stream: &mut UnixStream) -> Option<String> {
@@ -1037,15 +1053,7 @@ mod connection_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = bound(dir.path()).await;
 
-        // Each has said hello, or the deadline for it would free the place.
-        let mut held = Vec::new();
-        for _ in 0..MAX_OBSERVERS {
-            held.push(
-                connected(&path, WATCHING)
-                    .await
-                    .expect("an observer's place"),
-            );
-        }
+        let mut held = fill_observers(&path).await;
 
         // Observers have no more places, and are told so.
         let refused = hello(&path, WATCHING).await.unwrap();
@@ -1090,14 +1098,7 @@ mod connection_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = bound(dir.path()).await;
 
-        let mut held = Vec::new();
-        for _ in 0..MAX_OBSERVERS {
-            held.push(
-                connected(&path, WATCHING)
-                    .await
-                    .expect("an observer's place"),
-            );
-        }
+        let _held = fill_observers(&path).await;
 
         let mut visits = Vec::new();
         for _ in 0..MAX_VISITORS {
@@ -1171,14 +1172,7 @@ mod connection_tests {
         };
         let path = bound_with(dir.path(), shared).await;
 
-        let mut held = Vec::new();
-        for _ in 0..MAX_OBSERVERS {
-            held.push(
-                connected(&path, WATCHING)
-                    .await
-                    .expect("an observer's place"),
-            );
-        }
+        let _held = fill_observers(&path).await;
 
         let (mut visit, _) = connected(&path, CALLING).await.expect("a visit");
         let refused = request(&mut visit, r#""method":"mark_valid""#).await;
